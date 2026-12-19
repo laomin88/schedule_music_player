@@ -2939,3 +2939,17 @@ img {
     padding: 16px 14px 14px;
   }
 }
+/* The native share form and library use a flow container around the inner scrollable list. */
+html[data-native] .sheet-content > .ty-sheet-scroll {
+  position: static;
+  overflow: visible;
+}
+
+.ty-import-actions {
+  display: flex;
+  gap: 10px;
+}
+
+.ty-import-actions .ty-primary-block { flex: 2; }
+.ty-import-actions .ty-soft-block { flex: 1; }
+.ty-import-actions button:disabled { opacity: .6; }

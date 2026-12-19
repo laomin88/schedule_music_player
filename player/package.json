@@ -9,7 +9,7 @@
     "test:runtime": "playwright test",
     "test:sites": "node --test tests/sites-worker.test.mjs",
     "predev": "npm run check:runtime",
-    "dev": "vite",
+    "dev": "vite --config vite.share.config.ts",
     "predev:baidu": "npm run check:runtime",
     "dev:baidu": "node server/dev.mjs",
     "test:baidu": "node --test tests/baidu-server.test.mjs",

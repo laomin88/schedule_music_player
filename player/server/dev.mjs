@@ -6,8 +6,9 @@
  *     ├─ predev:baidu → npm run check:runtime
  *     └─ 本文件同时启动：
  *        1. Node API：127.0.0.1:8787，复用 server/baidu.mjs 的 createBaiduHandler；
- *        2. Vite 前端：127.0.0.1:5181（strictPort），沿用 vite.config.ts 原配置，
- *           仅覆盖 host/port/cors，并把 /api/baidu 代理到 8787。
+ *        2. Vite 前端：127.0.0.1:5181（strictPort），沿用 vite.share.config.ts
+ *           （其继承 vite.config.ts 基础配置并挂载 /api/share），仅覆盖
+ *           host/port/cors，并把 /api/baidu 代理到 8787。
  *
  * 凭证只从 player/.env 或 shell 环境变量读取（shell 优先，loadEnvFile 不覆盖
  * 已有变量），仅存在于 Node 服务进程内，绝不注入前端；日志不输出任何请求 URL、
@@ -23,7 +24,7 @@ import { createBaiduHandler, BAIDU_ORIGIN } from "./baidu.mjs";
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const PLAYER_ROOT = path.resolve(HERE, "..");
 const ENV_FILE = path.join(PLAYER_ROOT, ".env");
-const VITE_CONFIG = path.join(PLAYER_ROOT, "vite.config.ts");
+const VITE_CONFIG = path.join(PLAYER_ROOT, "vite.share.config.ts");
 
 const API_HOST = "127.0.0.1";
 const API_PORT = 8787;
@@ -139,7 +140,7 @@ async function main() {
   }
   log(`百度网盘 API 已监听 ${BAIDU_ORIGIN}（OAuth 回调固定 ${BAIDU_ORIGIN}/api/baidu/callback）`);
 
-  // 2) Vite 前端（固定 5181），沿用 vite.config.ts，仅覆盖监听参数与代理。
+  // 2) Vite 前端（固定 5181），沿用 vite.share.config.ts（内含基础配置与分享中间件），仅覆盖监听参数与代理。
   let vite;
   try {
     vite = await createViteServer({
