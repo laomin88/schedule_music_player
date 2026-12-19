@@ -1558,6 +1558,12 @@ img {
   transform: scale(0.98);
 }
 
+.ty-primary-block:disabled {
+  opacity: 0.5;
+  box-shadow: none;
+  transform: none;
+}
+
 .ty-field {
   display: flex;
   flex-direction: column;
@@ -1873,12 +1879,468 @@ img {
   user-select: none;
 }
 
-.ty-timer-play > .ty-primary-block {
-  margin-top: 14px;
-}
-
 .ty-option-grid.ty-timer-presets {
   grid-template-columns: repeat(2, 1fr);
+}
+
+/* Timer status (sleep close + this-run limit) */
+.ty-timer-status {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.ty-timer-status-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 9px 11px;
+  border: 1px solid var(--ty-line);
+  border-radius: 15px;
+  background: var(--ty-surface-soft);
+}
+
+.ty-timer-status-icon {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 11px;
+  background: #efe4ff;
+  color: var(--ty-purple-deep);
+}
+
+.ty-timer-status-icon.is-limit {
+  background: #e9f2ff;
+  color: #2f6cb4;
+}
+
+.ty-timer-status-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ty-timer-status-text span {
+  font-size: 11.5px;
+  color: var(--ty-muted);
+}
+
+.ty-timer-status-text strong {
+  font-size: 13px;
+  font-weight: 700;
+  color: var(--ty-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ty-timer-status-cancel {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 12px;
+  border: 1px solid var(--ty-line);
+  border-radius: 10px;
+  background: #ffffff;
+  color: var(--ty-purple-deep);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ty-timer-status-cancel:active {
+  transform: scale(0.97);
+}
+
+/* Play schedule list */
+.ty-sched-panel,
+.ty-sleep-panel,
+.ty-sched-editor {
+  display: flex;
+  flex-direction: column;
+}
+
+.ty-sched-list-shell {
+  position: relative;
+  flex: 1 1 315px;
+  height: 315px;
+  min-height: 0;
+  margin-bottom: 12px;
+  border-radius: 16px;
+}
+
+.ty-sched-list {
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+  padding: 2px;
+}
+
+.ty-sched-card {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+  padding: 12px 13px 9px;
+  border: 1.5px solid var(--ty-line);
+  border-radius: 17px;
+  background: #ffffff;
+}
+
+.ty-sched-card.is-off {
+  background: #fbf9ff;
+  opacity: 0.68;
+}
+
+.ty-sched-card-top {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ty-sched-card-time {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ty-sched-card-time strong {
+  font-size: 26px;
+  font-weight: 800;
+  line-height: 1;
+  letter-spacing: -0.5px;
+  color: var(--ty-ink);
+  font-variant-numeric: tabular-nums;
+}
+
+.ty-sched-card-time > span {
+  max-width: 140px;
+  padding: 2px 7px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: #f2eaff;
+  color: var(--ty-purple-deep);
+  font-size: 11px;
+  font-weight: 650;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ty-sched-card-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ty-sched-switch {
+  position: relative;
+  flex: 0 0 auto;
+  width: 46px;
+  height: 28px;
+  border-radius: 999px;
+  background: #ded4ef;
+  transition: background-color 0.18s ease;
+}
+
+.ty-sched-switch > span {
+  position: absolute;
+  top: 3px;
+  left: 3px;
+  width: 22px;
+  height: 22px;
+  border-radius: 999px;
+  background: #ffffff;
+  box-shadow: 0 2px 5px rgba(62, 38, 94, 0.25);
+  transition: transform 0.18s ease;
+}
+
+.ty-sched-switch.is-on {
+  background: var(--ty-purple);
+}
+
+.ty-sched-switch.is-on > span {
+  transform: translateX(18px);
+}
+
+.ty-sched-edit {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: var(--ty-surface-soft);
+  color: var(--ty-purple-deep);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ty-sched-edit:active {
+  transform: scale(0.96);
+}
+
+.ty-sched-card-body {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+  color: var(--ty-muted);
+  font-size: 11.5px;
+  line-height: 1.45;
+}
+
+.ty-sched-target-title {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ty-ink);
+  font-size: 13px;
+  font-weight: 650;
+  line-height: 1.35;
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.ty-sched-delete {
+  align-self: flex-start;
+  min-height: 36px;
+  padding: 0 4px;
+  color: #b05a78;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ty-sched-confirm {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding-top: 8px;
+  border-top: 1px dashed var(--ty-line);
+  color: var(--ty-muted);
+  font-size: 12px;
+}
+
+.ty-sched-confirm button {
+  min-height: 34px;
+  padding: 0 12px;
+  border-radius: 9px;
+  background: #f2ecfc;
+  color: var(--ty-purple-deep);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ty-sched-confirm .ty-sched-confirm-danger {
+  background: #fdeef2;
+  color: #c53f68;
+}
+
+.ty-sched-add {
+  margin-top: 2px;
+}
+
+/* Schedule editor */
+.ty-sched-editor {
+  gap: 12px;
+}
+
+.ty-sched-editor-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.ty-sched-editor-head h3 {
+  margin: 0;
+  color: var(--ty-ink);
+  font-size: 15px;
+  font-weight: 800;
+}
+
+.ty-sched-text-btn {
+  min-height: 38px;
+  padding: 0 12px;
+  border-radius: 10px;
+  background: #f4eefc;
+  color: var(--ty-purple-deep);
+  font-size: 12.5px;
+  font-weight: 650;
+}
+
+.ty-sched-editor-scroll-shell {
+  position: relative;
+  flex: 1 1 440px;
+  height: 440px;
+  min-height: 0;
+  border-radius: 14px;
+}
+
+.ty-sched-editor-fields {
+  display: flex;
+  flex-direction: column;
+  gap: 13px;
+  padding: 2px;
+}
+
+.ty-sched-field {
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ty-sched-label {
+  color: #6f5f8e;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.ty-sched-picker {
+  justify-content: center;
+  padding: 10px 14px;
+}
+
+.ty-sched-picker select {
+  min-width: 84px;
+  padding: 6px 10px;
+  font-size: 24px;
+}
+
+.ty-sched-picker .ty-timer-picker-colon {
+  font-size: 24px;
+}
+
+.ty-sched-repeat,
+.ty-sched-target,
+.ty-sched-duration,
+.ty-sched-weekdays {
+  display: grid;
+  gap: 6px;
+}
+
+.ty-sched-repeat {
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+}
+
+.ty-sched-target {
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+}
+
+.ty-sched-duration {
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+}
+
+.ty-sched-weekdays {
+  grid-template-columns: repeat(7, minmax(0, 1fr));
+  gap: 5px;
+}
+
+.ty-sched-repeat button,
+.ty-sched-target button,
+.ty-sched-duration button,
+.ty-sched-weekdays button {
+  min-height: 39px;
+  padding: 0 6px;
+  border: 1.5px solid #e8defb;
+  border-radius: 11px;
+  background: #fcfaff;
+  color: #7d6d9c;
+  font-size: 12px;
+  font-weight: 600;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.ty-sched-weekdays button {
+  padding: 0;
+  font-size: 11px;
+}
+
+.ty-sched-repeat button.is-active,
+.ty-sched-target button.is-active,
+.ty-sched-duration button.is-active,
+.ty-sched-weekdays button.is-active {
+  border-color: var(--ty-purple);
+  background: #f2e9ff;
+  color: #6d3bd1;
+  font-weight: 700;
+}
+
+.ty-sched-repeat button:disabled,
+.ty-sched-target button:disabled {
+  opacity: 0.45;
+}
+
+.ty-sched-select {
+  box-sizing: border-box;
+  width: 100%;
+  min-height: 42px;
+  padding: 8px 12px;
+  border: 1px solid var(--ty-line);
+  border-radius: 12px;
+  background: #ffffff;
+  color: var(--ty-ink);
+  font-size: 13px;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.ty-sched-select:focus-visible {
+  border-color: var(--ty-purple);
+  outline: 2px solid var(--ty-purple);
+  outline-offset: 2px;
+}
+
+.ty-sched-inline-warn {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  margin: 0;
+  color: #c2672d;
+  font-size: 11.5px;
+  font-weight: 600;
+}
+
+.ty-sched-preview {
+  display: flex;
+  align-items: flex-start;
+  gap: 7px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  background: #f6f1ff;
+  color: #6f5f8e;
+  font-size: 12px;
+  line-height: 1.45;
+}
+
+.ty-sched-preview.is-error {
+  flex-direction: column;
+  gap: 5px;
+  background: #fdf1f4;
+  color: #b8435f;
+}
+
+.ty-sched-preview > span {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+}
+
+.ty-sched-preview strong {
+  color: var(--ty-purple-deep);
+}
+
+.ty-sched-preview.is-error strong {
+  color: inherit;
+}
+
+.ty-sched-editor > .ty-primary-block {
+  margin-top: 0;
+}
+
+.ty-sched-editor > .ty-danger-block {
+  margin-top: 0;
 }
 
 .ty-danger-block {
@@ -2326,4 +2788,444 @@ img {
   font-size: 11px;
   line-height: 1.6;
   color: #9a8db5;
+}
+
+/* ---------------- Multi-action timer & playlists ---------------- */
+
+.ty-sched-inline-actions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.ty-sched-inline-actions .ty-sched-text-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ty-sched-actions {
+  display: grid;
+  grid-template-columns: repeat(3, minmax(0, 1fr));
+  gap: 6px;
+}
+
+.ty-sched-actions button {
+  min-height: 40px;
+  padding: 0 5px;
+  border: 1.5px solid #e8defb;
+  border-radius: 11px;
+  background: #fcfaff;
+  color: #7d6d9c;
+  font-size: 11.5px;
+  font-weight: 600;
+  line-height: 1.25;
+  transition: border-color 0.16s ease, background-color 0.16s ease, color 0.16s ease;
+}
+
+.ty-sched-actions button.is-active {
+  border-color: var(--ty-purple);
+  background: var(--ty-purple);
+  color: #ffffff;
+  box-shadow: 0 4px 10px -4px rgba(112, 55, 202, 0.55);
+}
+
+/* Queue scope header */
+.ty-queue-scope {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin: 0 2px 10px;
+}
+
+.ty-queue-scope-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  overflow: hidden;
+  color: var(--ty-ink);
+  font-size: 13px;
+  font-weight: 750;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ty-queue-scope-name svg {
+  flex: 0 0 auto;
+  color: var(--ty-purple-deep);
+}
+
+.ty-queue-scope-exit,
+.ty-queue-playlists {
+  flex: 0 0 auto;
+  min-height: 36px;
+  padding: 0 11px;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  border-radius: 10px;
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ty-queue-scope-exit {
+  background: #f2eaff;
+  color: var(--ty-purple-deep);
+}
+
+.ty-queue-playlists {
+  background: #ffffff;
+  border: 1.5px solid #e4d7fb;
+  color: #6d3bd1;
+}
+
+.ty-queue-scope-exit:active,
+.ty-queue-playlists:active {
+  transform: scale(0.97);
+}
+
+.ty-queue-scope-warn {
+  margin: 0 2px 10px;
+}
+
+.ty-queue-list .ty-empty {
+  padding: 26px 12px;
+}
+
+/* Playlist list */
+.ty-playlists-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ty-playlist-list-shell {
+  position: relative;
+  flex: 1 1 310px;
+  height: 310px;
+  min-height: 0;
+  border-radius: 16px;
+}
+
+.ty-playlist-list {
+  list-style: none;
+  margin: 0;
+  padding: 2px;
+  display: flex;
+  flex-direction: column;
+  gap: 9px;
+}
+
+.ty-playlist-card {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 11px 12px;
+  border: 1.5px solid var(--ty-line);
+  border-radius: 16px;
+  background: #ffffff;
+}
+
+.ty-playlist-card.is-active {
+  border-color: #c9aaf8;
+  background: #fbf7ff;
+}
+
+.ty-playlist-card-main {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.ty-playlist-card-main strong {
+  overflow: hidden;
+  color: var(--ty-ink);
+  font-size: 14px;
+  font-weight: 750;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ty-playlist-card-main > span {
+  overflow: hidden;
+  color: var(--ty-muted);
+  font-size: 11.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ty-playlist-card-actions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.ty-playlist-card-actions button {
+  min-height: 36px;
+  padding: 0 10px;
+  border-radius: 9px;
+  background: #f4eefc;
+  color: var(--ty-purple-deep);
+  font-size: 12px;
+  font-weight: 650;
+}
+
+.ty-playlist-card-actions button:active {
+  transform: scale(0.96);
+}
+
+/* Playlist editor */
+.ty-playlist-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ty-playlist-name {
+  position: relative;
+}
+
+.ty-playlist-name input {
+  width: 100%;
+  height: 46px;
+  padding: 0 14px;
+  border: 1.5px solid #e4d7fb;
+  border-radius: 13px;
+  background: #ffffff;
+  color: var(--ty-ink);
+  font: inherit;
+  font-size: 14px;
+  font-weight: 600;
+  outline: none;
+}
+
+.ty-playlist-name input::placeholder {
+  color: #a99bc0;
+  font-weight: 500;
+}
+
+.ty-playlist-name input:focus {
+  border-color: var(--ty-purple);
+  box-shadow: 0 0 0 3px rgba(145, 79, 234, 0.14);
+}
+
+.ty-playlist-scroll-shell {
+  position: relative;
+  flex: 1 1 440px;
+  height: 440px;
+  min-height: 0;
+  border-radius: 14px;
+}
+
+/* Keep the playlist sheet compact while the simulated keyboard is up. */
+.bottom-sheet:has(.ty-playlist-name input:focus) .ty-playlist-scroll-shell {
+  flex-basis: 120px;
+  height: 120px;
+}
+
+.ty-playlist-scroll {
+  padding: 2px;
+}
+
+.ty-playlist-section + .ty-playlist-section {
+  margin-top: 16px;
+}
+
+.ty-playlist-section-title {
+  margin: 0 2px 8px;
+  color: #6f5f8e;
+  font-size: 12px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.ty-playlist-empty {
+  margin: 0;
+  padding: 16px 12px;
+  border-radius: 13px;
+  background: #faf7ff;
+  color: var(--ty-muted);
+  font-size: 12.5px;
+  text-align: center;
+}
+
+.ty-playlist-items,
+.ty-playlist-picks {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 7px;
+}
+
+.ty-playlist-items > li {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 8px 9px;
+  border: 1px solid var(--ty-line);
+  border-radius: 13px;
+  background: #ffffff;
+}
+
+.ty-playlist-order {
+  flex: 0 0 auto;
+  width: 20px;
+  color: #a38fc4;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+  text-align: center;
+}
+
+.ty-playlist-item-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ty-playlist-item-meta strong {
+  overflow: hidden;
+  color: var(--ty-ink);
+  font-size: 12.5px;
+  font-weight: 650;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ty-playlist-item-meta > span {
+  overflow: hidden;
+  color: var(--ty-muted);
+  font-size: 10.5px;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+.ty-playlist-item-actions {
+  flex: 0 0 auto;
+  display: flex;
+  gap: 4px;
+}
+
+.ty-playlist-item-actions button {
+  min-width: 36px;
+  min-height: 32px;
+  padding: 0 6px;
+  border-radius: 8px;
+  background: #f4eefc;
+  color: var(--ty-purple-deep);
+  font-size: 11px;
+  font-weight: 650;
+}
+
+.ty-playlist-item-actions button:disabled {
+  opacity: 0.38;
+}
+
+.ty-playlist-pick {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 7px 8px;
+  border: 1px solid transparent;
+  border-radius: 13px;
+  background: #fbf9ff;
+  text-align: left;
+}
+
+.ty-playlist-pick.is-added {
+  border-color: #d9c6fb;
+  background: #f4ecff;
+}
+
+.ty-playlist-pick-mark {
+  flex: 0 0 auto;
+  width: 22px;
+  height: 22px;
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: #efe6ff;
+  color: var(--ty-purple-deep);
+}
+
+.ty-playlist-pick.is-added .ty-playlist-pick-mark {
+  background: var(--ty-purple);
+  color: #ffffff;
+}
+
+.ty-playlist-pick .ty-track-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ty-playlist-footer {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.ty-playlist-footer > .ty-primary-block {
+  margin-top: 0;
+}
+
+.ty-playlist-footer-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.ty-playlist-footer-row .ty-sched-text-btn {
+  min-height: 34px;
+}
+
+.ty-playlist-affected {
+  color: #9a8db5;
+  font-size: 11px;
+  text-align: right;
+}
+
+.ty-playlist-footer > .ty-danger-block {
+  margin-top: 2px;
+}
+
+.ty-playlist-return {
+  align-self: flex-start;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+/* Timer & playlist sheets own their internal scroll to avoid double scroll. */
+.sheet-content:has(> .ty-timer-tabs),
+.sheet-content:has(> .ty-playlists-panel),
+.sheet-content:has(> .ty-playlist-editor) {
+  display: flex;
+  flex-direction: column;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.sheet-content:has(> .ty-timer-tabs) > .ty-tabs,
+.sheet-content:has(> .ty-timer-tabs) > .ty-timer-status {
+  flex: 0 0 auto;
+}
+
+.sheet-content:has(> .ty-timer-tabs) > .ty-sched-panel,
+.sheet-content:has(> .ty-timer-tabs) > .ty-sched-editor,
+.sheet-content:has(> .ty-timer-tabs) > .ty-sleep-panel,
+.sheet-content:has(> .ty-playlists-panel) > .ty-playlists-panel,
+.sheet-content:has(> .ty-playlist-editor) > .ty-playlist-editor {
+  flex: 1 1 auto;
+  min-height: 0;
 }
