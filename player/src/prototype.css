@@ -1824,6 +1824,63 @@ img {
   color: var(--ty-purple);
 }
 
+.ty-tabs.ty-timer-tabs {
+  grid-template-columns: repeat(2, 1fr);
+}
+
+.ty-timer-picker {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 10px;
+  width: 100%;
+  padding: 14px 18px;
+  border: 1px solid var(--ty-line);
+  border-radius: 20px;
+  background: var(--ty-surface-soft);
+}
+
+.ty-timer-picker select {
+  box-sizing: border-box;
+  appearance: auto;
+  -webkit-appearance: menulist;
+  min-width: 92px;
+  padding: 8px 12px;
+  border: 1px solid var(--ty-line);
+  border-radius: 14px;
+  background: #ffffff;
+  color: var(--ty-ink);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.1;
+  text-align: center;
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+}
+
+.ty-timer-picker select:focus-visible {
+  border-color: var(--ty-purple);
+  outline: 2px solid var(--ty-purple);
+  outline-offset: 2px;
+}
+
+.ty-timer-picker-colon {
+  color: var(--ty-purple);
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1;
+  user-select: none;
+}
+
+.ty-timer-play > .ty-primary-block {
+  margin-top: 14px;
+}
+
+.ty-option-grid.ty-timer-presets {
+  grid-template-columns: repeat(2, 1fr);
+}
+
 .ty-danger-block {
   width: 100%;
   height: 46px;

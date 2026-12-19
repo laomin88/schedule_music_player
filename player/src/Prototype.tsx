@@ -553,9 +553,24 @@ export default function Prototype() {
   const baiduLoginWindowRef = useRef<Window | null>(null);
   const baiduPollTimerRef = useRef<number | null>(null);
 
-  const [timerMin, setTimerMin] = useState<number | null>(null);
-  const [timerEndsAt, setTimerEndsAt] = useState<number | null>(null);
-  const [timerRemain, setTimerRemain] = useState<number | null>(null);
+  const [timerTask, setTimerTask] = useState<TimerTask | null>(null);
+  const [timerAction, setTimerAction] = useState<TimerAction>("play");
+  const [hour, setHour] = useState<number>(0);
+  const [minute, setMinute] = useState<number>(0);
+  const [now, setNow] = useState<number>(Date.now());
+  const taskRef = useRef<TimerTask | null>(null);
+
+  const openTimer = () => {
+    setTimerAction(timerTask?.action ?? "play");
+
+    const deadline = timerTask?.deadline ?? Date.now() + 5 * 60 * 1000;
+    const deadlineDate = new Date(deadline);
+
+    setHour(deadlineDate.getHours());
+    setMinute(deadlineDate.getMinutes());
+    setNow(Date.now());
+  };
+
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [outputId, setOutputId] = useState<string>("");
   const [outputHint, setOutputHint] = useState("");
@@ -577,7 +592,6 @@ export default function Prototype() {
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
-  const endAtRef = useRef<number | null>(null);
   const playIntentRef = useRef(false);
   const currentIdRef = useRef(currentId);
   currentIdRef.current = currentId;
@@ -1023,39 +1037,82 @@ export default function Prototype() {
     [duration, current],
   );
 
-  const stopTimer = useCallback(() => {
-    setTimerMin(null);
-    setTimerEndsAt(null);
-    setTimerRemain(null);
-    endAtRef.current = null;
+  const nextDeadline = useCallback((h: number, m: number, from = Date.now()) => {
+    const target = new Date(from);
+    target.setHours(h, m, 0, 0);
+    if (target.getTime() <= from) target.setDate(target.getDate() + 1);
+    return target.getTime();
   }, []);
 
-  // Sleep timer tick.
+  const playDeadline = nextDeadline(hour, minute, now);
+  const remaining = timerTask ? Math.max(0, Math.ceil((timerTask.deadline - now) / 1000)) : 0;
+
+  const clockLabel = (ms: number) => {
+    const d = new Date(ms);
+    const isToday = d.toDateString() === new Date(now).toDateString();
+    const hh = String(d.getHours()).padStart(2, "0");
+    const mm = String(d.getMinutes()).padStart(2, "0");
+    return `${isToday ? "今天" : "明天"} ${hh}:${mm}`;
+  };
+
+  const stopTimer = useCallback(() => {
+    taskRef.current = null;
+    setTimerTask(null);
+  }, []);
+
+  const startTimer = (minutes?: number) => {
+    // Recompute the wall-clock deadline at confirm time so a minute boundary
+    // crossed while the sheet was open cannot schedule the past minute.
+    const deadline = minutes ? Date.now() + minutes * 60 * 1000 : nextDeadline(hour, minute);
+    const task: TimerTask = {
+      id: Date.now(),
+      action: minutes ? "pause" : "play",
+      deadline,
+      presetMinutes: minutes,
+    };
+
+    taskRef.current = task;
+    setTimerTask(task);
+    setNow(Date.now());
+    setSheet(null);
+
+    showToast(
+      minutes ? `将在 ${minutes} 分钟后暂停播放` : `将在 ${clockLabel(deadline)} 恢复播放`,
+    );
+  };
+
+  // Single one-shot task: tick while a task exists or the timer sheet is open
+  // (the sheet needs a live preview), and catch up when the page is visible again.
   useEffect(() => {
-    if (!timerEndsAt) return;
+    if (!timerTask && sheet !== "timer") return;
+
     const tick = () => {
-      const remain = Math.max(0, Math.round((timerEndsAt - Date.now()) / 1000));
-      setTimerRemain(remain);
-      if (remain <= 0) {
-        audioRef.current?.pause();
+      setNow(Date.now());
+
+      if (timerTask && taskRef.current === timerTask && Date.now() >= timerTask.deadline) {
+        // Clear the task before acting so a second tick cannot re-enter.
         stopTimer();
-        showToast("定时已到", "已暂停播放。");
+
+        if (timerTask.action === "pause") {
+          audioRef.current?.pause();
+          showToast("定时已到，已暂停播放");
+        } else if (!hasCurrentTrack) {
+          showToast("队列为空，无法播放");
+        } else if (audioRef.current?.paused) {
+          void handlePlay();
+        }
       }
     };
-    tick();
-    const id = window.setInterval(tick, 1000);
-    return () => window.clearInterval(id);
-  }, [timerEndsAt, stopTimer, showToast]);
 
-  const startTimer = (minutes: number) => {
-    const ends = Date.now() + minutes * 60_000;
-    endAtRef.current = ends;
-    setTimerMin(minutes);
-    setTimerEndsAt(ends);
-    setTimerRemain(minutes * 60);
-    setSheet(null);
-    showToast(`将在 ${minutes} 分钟后暂停`);
-  };
+    tick();
+    const intervalId = window.setInterval(tick, 1000);
+    document.addEventListener("visibilitychange", tick);
+
+    return () => {
+      window.clearInterval(intervalId);
+      document.removeEventListener("visibilitychange", tick);
+    };
+  }, [timerTask, sheet, stopTimer, showToast, hasCurrentTrack, handlePlay]);
 
   /* ------------------------------ queue logic ------------------------------ */
 
@@ -1692,6 +1749,7 @@ export default function Prototype() {
   const openSheet = (name: SheetName) => {
     keyboard.hide();
     if (name === "output") void loadOutputs();
+    if (name === "timer") openTimer();
     setSheet(name);
   };
 
@@ -1711,8 +1769,6 @@ export default function Prototype() {
     device.geometry.screen.height - (device.platform === "android" ? device.geometry.safeArea.bottom : 0);
   const scale = Math.min(device.geometry.screen.width / 393, availableH / 852);
   const [bgOk, setBgOk] = useState(true);
-
-  const activeTimerLabel = timerMin ? `${timerMin} 分钟` : null;
 
   return (
     <div className="ty-root" style={{ "--ty-scale": scale } as CSSProperties}>
@@ -1920,9 +1976,17 @@ export default function Prototype() {
           <button type="button" className="ty-secondary-btn" onClick={() => openSheet("timer")}>
             <span className="ty-secondary-icon">
               <Timer size={27} weight="regular" />
-              {timerMin ? <span className="ty-secondary-badge">{timerRemain !== null ? formatTime(timerRemain) : `${timerMin}m`}</span> : null}
+              {timerTask ? (
+                <span className="ty-secondary-badge">
+                  {timerTask.action === "play"
+                    ? clockLabel(timerTask.deadline).slice(-5)
+                    : formatTime(remaining)}
+                </span>
+              ) : null}
             </span>
-            <span className="ty-secondary-label">定时</span>
+            <span className="ty-secondary-label">
+              {!timerTask ? "定时" : timerTask.action === "play" ? "定时播放" : "定时关闭"}
+            </span>
           </button>
           <button type="button" className="ty-secondary-btn" onClick={() => openSheet("speed")}>
             <span className="ty-secondary-value">{Number.isInteger(rate) ? rate.toFixed(1) : rate}x</span>
@@ -2443,23 +2507,108 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* Timer */}
-      <BottomSheet open={sheet === "timer"} onOpenChange={(o) => setSheet(o ? "timer" : null)} title="定时关闭" description={timerRemain !== null ? `剩余 ${formatTime(timerRemain)}` : "到时间后自动暂停播放"}>
-        <div className="ty-option-grid">
-          {TIMER_OPTIONS.map((m) => (
-            <button
-              key={m}
-              type="button"
-              className={`ty-option-card${timerMin === m ? " is-active" : ""}`}
-              onClick={() => startTimer(m)}
-            >
-              <ClockCountdown size={22} />
-              <strong>{m} 分钟</strong>
-              {timerMin === m ? <Check size={15} weight="bold" className="ty-option-check" /> : null}
-            </button>
-          ))}
+      <BottomSheet
+        open={sheet === "timer"}
+        onOpenChange={(o) => setSheet(o ? "timer" : null)}
+        title="定时"
+        description={
+          timerTask
+            ? timerTask.action === "play"
+              ? `${clockLabel(timerTask.deadline)} 播放`
+              : `剩余 ${formatTime(remaining)} 后暂停`
+            : "设置定时播放或定时关闭"
+        }
+      >
+        <div className="ty-tabs ty-timer-tabs" role="tablist">
+          <button
+            type="button"
+            role="tab"
+            className={`ty-tab${timerAction === "play" ? " is-active" : ""}`}
+            aria-selected={timerAction === "play"}
+            onClick={() => setTimerAction("play")}
+          >
+            定时播放
+          </button>
+          <button
+            type="button"
+            role="tab"
+            className={`ty-tab${timerAction === "pause" ? " is-active" : ""}`}
+            aria-selected={timerAction === "pause"}
+            onClick={() => setTimerAction("pause")}
+          >
+            定时关闭
+          </button>
         </div>
-        {timerMin ? (
-          <button type="button" className="ty-danger-block" onClick={() => { stopTimer(); setSheet(null); }}>
+
+        {timerAction === "play" ? (
+          <div className="ty-timer-play">
+            <div className="ty-timer-picker">
+              <label className="ty-timer-picker-item">
+                <select
+                  value={hour}
+                  aria-label="小时"
+                  onChange={(e) => setHour(Number(e.target.value))}
+                >
+                  {Array.from({ length: 24 }, (_, i) => (
+                    <option key={i} value={i}>
+                      {String(i).padStart(2, "0")}
+                    </option>
+                  ))}
+                </select>
+              </label>
+              <span className="ty-timer-picker-colon" aria-hidden="true">
+                :
+              </span>
+              <label className="ty-timer-picker-item">
+                <select
+                  value={minute}
+                  aria-label="分钟"
+                  onChange={(e) => setMinute(Number(e.target.value))}
+                >
+                  {Array.from({ length: 60 }, (_, i) => (
+                    <option key={i} value={i}>
+                      {String(i).padStart(2, "0")}
+                    </option>
+                  ))}
+                </select>
+              </label>
+            </div>
+            <button type="button" className="ty-primary-block" onClick={() => startTimer()}>
+              {clockLabel(playDeadline)} 播放
+            </button>
+            <p className="ty-sheet-note">
+              请保持页面打开。到点将续播当时选中的曲目，浏览器可能限制自动播放。
+            </p>
+          </div>
+        ) : (
+          <div className="ty-option-grid ty-timer-presets">
+            {TIMER_OPTIONS.map((m) => {
+              const active = timerTask?.action === "pause" && timerTask.presetMinutes === m;
+              return (
+                <button
+                  key={m}
+                  type="button"
+                  className={`ty-option-card${active ? " is-active" : ""}`}
+                  onClick={() => startTimer(m)}
+                >
+                  <ClockCountdown size={22} />
+                  <strong>{m} 分钟</strong>
+                  {active ? <Check size={15} weight="bold" className="ty-option-check" /> : null}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {timerTask ? (
+          <button
+            type="button"
+            className="ty-danger-block"
+            onClick={() => {
+              stopTimer();
+              setSheet(null);
+            }}
+          >
             <X size={16} weight="bold" /> 取消定时
           </button>
         ) : null}
