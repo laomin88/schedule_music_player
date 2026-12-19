@@ -60,6 +60,40 @@ import {
   useKeyboard,
   useMobileDevice,
 } from "./mobile";
+import {
+  REPEAT_OPTIONS,
+  SCHEDULE_ACTIONS,
+  SCHEDULE_ACTION_LABELS,
+  WEEKDAY_LABELS,
+  buildDateOptions,
+  collectDue,
+  createScheduleId,
+  dateAtLocal,
+  draftToSchedule,
+  isPlayAction,
+  loadScheduleStore,
+  localDateKey,
+  makeDefaultDraft,
+  nextOccurrence,
+  pad2,
+  repeatLabel,
+  saveScheduleStore,
+  scheduleActionOf,
+  scheduleToDraft,
+  validateDraft,
+  type PlaySchedule,
+  type ScheduleAction,
+  type ScheduleDraft,
+  type ScheduleStore,
+} from "./schedule";
+import {
+  createPlaylistId,
+  loadPlaylistStore,
+  savePlaylistStore,
+  type Playlist,
+  type PlaylistItem,
+  type PlaylistStore,
+} from "./playlists";
 
 /* ---------------------------------- types --------------------------------- */
 const isNativeApp = document.documentElement.hasAttribute("data-native");
@@ -84,6 +118,7 @@ type SheetName =
   | "speed"
   | "output"
   | "queue"
+  | "playlists"
   | "details"
   | "more"
   | null;
@@ -93,12 +128,18 @@ type TimerAction = "play" | "pause";
 /** 蓝牙 GATT 连接的唯一状态机。 */
 type BleStatus = "idle" | "choosing" | "connecting" | "connected" | "disconnected" | "error";
 
-/** A single scheduled task: one action at one absolute deadline. */
-interface TimerTask {
-  id: number;
-  action: TimerAction;
+interface PlayLimitState {
   deadline: number;
-  presetMinutes?: number;
+  scheduleId: string;
+  minutes: number;
+}
+
+interface PlaylistEditorState {
+  /** null while creating a new playlist. */
+  id: string | null;
+  name: string;
+  items: PlaylistItem[];
+  confirmDelete: boolean;
 }
 
 interface Track {
@@ -605,23 +646,60 @@ export default function Prototype() {
   const baiduLoginTimeoutRef = useRef<number | null>(null);
   const autoEnteredSessionRef = useRef<string | null>(null);
 
-  const [timerTask, setTimerTask] = useState<TimerTask | null>(null);
+  const [scheduleStore, setScheduleStore] = useState<ScheduleStore>(() => loadScheduleStore());
+  const scheduleStoreRef = useRef<ScheduleStore>(scheduleStore);
+  const commitScheduleStore = useCallback((updater: (prev: ScheduleStore) => ScheduleStore) => {
+    const next = updater(scheduleStoreRef.current);
+    scheduleStoreRef.current = next;
+    setScheduleStore(next);
+  }, []);
+  useEffect(() => {
+    saveScheduleStore(scheduleStore);
+  }, [scheduleStore]);
+
+  // ---- playlists ----
+  const playlistBootRef = useRef<ReturnType<typeof loadPlaylistStore> | null>(null);
+  if (!playlistBootRef.current) playlistBootRef.current = loadPlaylistStore();
+  const [playlistStore, setPlaylistStore] = useState<PlaylistStore>(playlistBootRef.current.store);
+  const playlistStoreRef = useRef<PlaylistStore>(playlistStore);
+  const commitPlaylistStore = useCallback((updater: (prev: PlaylistStore) => PlaylistStore) => {
+    const next = updater(playlistStoreRef.current);
+    playlistStoreRef.current = next;
+    setPlaylistStore(next);
+  }, []);
+  useEffect(() => {
+    savePlaylistStore(playlistStore);
+  }, [playlistStore]);
+  const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
+  const activePlaylistIdRef = useRef<string | null>(null);
+  const setActivePlaylist = useCallback((id: string | null) => {
+    activePlaylistIdRef.current = id;
+    setActivePlaylistId(id);
+  }, []);
+  const [playlistEditor, setPlaylistEditor] = useState<PlaylistEditorState | null>(null);
+  /** Opened from the schedule editor: choosing/creating returns to the draft. */
+  const [playlistPickForSchedule, setPlaylistPickForSchedule] = useState(false);
+
   const [timerAction, setTimerAction] = useState<TimerAction>("play");
-  const [hour, setHour] = useState<number>(0);
-  const [minute, setMinute] = useState<number>(0);
   const [now, setNow] = useState<number>(Date.now());
-  const taskRef = useRef<TimerTask | null>(null);
+  const [editorId, setEditorId] = useState<string | "new" | null>(null);
+  const [draft, setDraft] = useState<ScheduleDraft | null>(null);
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
 
-  const openTimer = () => {
-    setTimerAction(timerTask?.action ?? "play");
-
-    const deadline = timerTask?.deadline ?? Date.now() + 5 * 60 * 1000;
-    const deadlineDate = new Date(deadline);
-
-    setHour(deadlineDate.getHours());
-    setMinute(deadlineDate.getMinutes());
-    setNow(Date.now());
-  };
+  const [playLimit, setPlayLimitState] = useState<PlayLimitState | null>(null);
+  const playLimitRef = useRef<PlayLimitState | null>(null);
+  const setPlayLimit = useCallback((value: PlayLimitState | null) => {
+    playLimitRef.current = value;
+    setPlayLimitState(value);
+  }, []);
+  /** A scheduled run requested but not yet confirmed by actual playback. */
+  const pendingPlayRef = useRef<{
+    scheduleId: string;
+    trackId: string;
+    durationMinutes: number | null;
+    title: string;
+    note?: string;
+  } | null>(null);
 
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [outputId, setOutputId] = useState<string>("");
@@ -672,8 +750,34 @@ export default function Prototype() {
     () => tracks.find((t) => t.id === currentId) ?? tracks[0] ?? EMPTY_TRACK,
     [tracks, currentId, EMPTY_TRACK],
   );
-  const currentIndex = tracks.findIndex((t) => t.id === current?.id);
+
+  const playlists = playlistStore.playlists;
+  const activePlaylist = playlists.find((p) => p.id === activePlaylistId) ?? null;
+  /** Playback scope: the ordered, still-existing members of the active playlist. */
+  const queueTracks = useMemo(() => {
+    if (!activePlaylist) return tracks;
+    const byId = new Map(tracks.map((t) => [t.id, t]));
+    const seen = new Set<string>();
+    const scoped: Track[] = [];
+    activePlaylist.items.forEach((item) => {
+      if (!item.trackId || seen.has(item.trackId)) return;
+      const track = byId.get(item.trackId);
+      if (!track) return;
+      seen.add(item.trackId);
+      scoped.push(track);
+    });
+    return scoped;
+  }, [activePlaylist, tracks]);
+  const activePlaylistInvalidCount = useMemo(() => {
+    if (!activePlaylist) return 0;
+    const existing = new Set(tracks.map((t) => t.id));
+    return activePlaylist.items.filter((item) => !item.trackId || !existing.has(item.trackId)).length;
+  }, [activePlaylist, tracks]);
   const hasCurrentTrack = current.id !== "__empty__";
+  const queueTracksRef = useRef(queueTracks);
+  queueTracksRef.current = queueTracks;
+  const playlistsRef = useRef(playlists);
+  playlistsRef.current = playlists;
 
   const showToast = useCallback(
     (title: string, description?: string, actions?: ToastData["actions"], modeHint = false) => {
@@ -683,6 +787,30 @@ export default function Prototype() {
     },
     [],
   );
+
+  // Tell the user when reloaded playlists lost references that cannot survive a
+  // refresh (local files, network URLs). The entries stay visible for removal.
+  useEffect(() => {
+    const invalid = playlistBootRef.current?.invalidItems ?? 0;
+    if (invalid > 0) {
+      showToast("部分歌单条目需重新添加", `${invalid} 个本地或网络曲目在刷新后失效。`);
+    }
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, []);
+
+  const resolvePlaylistItems = useCallback((playlist: Playlist, list: Track[]): Track[] => {
+    const byId = new Map(list.map((t) => [t.id, t]));
+    const seen = new Set<string>();
+    const resolved: Track[] = [];
+    playlist.items.forEach((item) => {
+      if (!item.trackId || seen.has(item.trackId)) return;
+      const track = byId.get(item.trackId);
+      if (!track) return;
+      seen.add(item.trackId);
+      resolved.push(track);
+    });
+    return resolved;
+  }, []);
 
   /* --------------------------- baidu connection ---------------------------- */
 
@@ -735,6 +863,12 @@ export default function Prototype() {
     const currentTrack = tracksRefForError.current.find((t) => t.id === currentIdRef.current);
     if (currentTrack?.kind === "baidu") {
       playIntentRef.current = false;
+      // The replaced baidu run no longer has a valid track, so drop its
+      // request limit, pending intent and playlist scope. The independent
+      // sleep timer, stored schedules and playlists themselves stay intact.
+      pendingPlayRef.current = null;
+      setPlayLimit(null);
+      setActivePlaylist(null);
       const fallback =
         tracksRefForError.current.find((t) => t.kind === "demo") ??
         tracksRefForError.current.find((t) => t.kind !== "baidu") ??
@@ -749,7 +883,7 @@ export default function Prototype() {
     setBaiduStatus(disconnected);
     setBaiduAuthMessage(authMessage);
     setBaiduStatusError("");
-  }, []);
+  }, [setActivePlaylist, setPlayLimit]);
 
   const applyBaiduStatus = useCallback((status: BaiduStatus) => {
     const prev = baiduStatusRef.current;
@@ -1127,21 +1261,42 @@ export default function Prototype() {
     };
   }, []);
 
-  const handlePlay = useCallback(async () => {
+  const handlePlay = useCallback(async (): Promise<boolean> => {
     const el = audioRef.current;
-    if (!el || !current) return;
+    if (!el || !current) return false;
+    // Remember which run this attempt belongs to, so a late rejection from a
+    // replaced track/task cannot clear or report against the new one.
+    const pendingAtStart = pendingPlayRef.current;
+    const trackIdAtStart = currentIdRef.current;
     setLoadError(null);
     try {
       await el.play();
+      return true;
     } catch (err) {
+      // Already superseded by a new task or track: leave its state untouched.
+      if (
+        currentIdRef.current !== trackIdAtStart ||
+        pendingPlayRef.current !== pendingAtStart
+      ) {
+        return false;
+      }
       const name = err instanceof DOMException ? err.name : "";
+      const pending =
+        pendingAtStart && pendingAtStart.trackId === currentIdRef.current
+          ? pendingAtStart
+          : null;
+      // A late rejection from a replaced track must not clear the new intent.
+      if (pending) pendingPlayRef.current = null;
       if (name === "NotAllowedError") {
         showToast("浏览器拦截了自动播放", "请再次点击播放按钮开始播放。");
       } else if (name === "NotSupportedError") {
         setLoadError("当前浏览器不支持该媒体格式，可换一个文件或链接。");
+        if (pending) showToast("定时播放未能开始", "当前浏览器不支持该媒体格式。");
       } else {
         setLoadError("媒体暂时无法播放，请重试或更换来源。");
+        if (pending) showToast("定时播放未能开始", "媒体暂时无法播放，请检查来源。");
       }
+      return false;
     }
   }, [current, showToast]);
   // Keep addTracks stable across track changes: handlePlay depends on the
@@ -1152,9 +1307,19 @@ export default function Prototype() {
   const togglePlay = useCallback(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (el.paused) void handlePlay();
-    else el.pause();
-  }, [handlePlay]);
+    if (el.paused) {
+      void handlePlay();
+    } else {
+      // A manual pause cancels the current run's limit and pending intent.
+      if (playLimitRef.current) {
+        setPlayLimit(null);
+        showToast("已暂停，并取消本次播放限时");
+      }
+      pendingPlayRef.current = null;
+      playIntentRef.current = false;
+      el.pause();
+    }
+  }, [handlePlay, setPlayLimit, showToast]);
 
   const seekTo = useCallback(
     (t: number) => {
@@ -1173,88 +1338,599 @@ export default function Prototype() {
     [duration, current],
   );
 
-  const nextDeadline = useCallback((h: number, m: number, from = Date.now()) => {
-    const target = new Date(from);
-    target.setHours(h, m, 0, 0);
-    if (target.getTime() <= from) target.setDate(target.getDate() + 1);
-    return target.getTime();
-  }, []);
+  /* ------------------------------ scheduling ------------------------------ */
 
-  const playDeadline = nextDeadline(hour, minute, now);
-  const remaining = timerTask ? Math.max(0, Math.ceil((timerTask.deadline - now) / 1000)) : 0;
+  const schedules = scheduleStore.schedules;
+  const sleep = scheduleStore.sleep;
+  const trackIds = useMemo(() => new Set(tracks.map((t) => t.id)), [tracks]);
+  const playlistIds = useMemo(() => new Set(playlists.map((p) => p.id)), [playlists]);
+  const playlistById = useMemo(() => new Map(playlists.map((p) => [p.id, p])), [playlists]);
 
-  const clockLabel = (ms: number) => {
+  /** Why a task cannot run as saved, or null when its target is usable. */
+  const scheduleTargetIssue = useCallback(
+    (schedule: PlaySchedule): string | null => {
+      const action = scheduleActionOf(schedule);
+      if (action === "play-track") {
+        if (schedule.target.kind !== "track" || !schedule.target.trackId) {
+          return "目标曲目需重选";
+        }
+        if (!trackIds.has(schedule.target.trackId)) return "目标曲目需重选";
+      } else if (action === "play-playlist") {
+        if (schedule.target.kind !== "playlist" || !schedule.target.playlistId) {
+          return "播放歌单需重选";
+        }
+        const playlist = playlistById.get(schedule.target.playlistId);
+        if (!playlist) return "歌单已删除，需重选";
+        if (resolvePlaylistItems(playlist, tracks).length === 0) return "歌单暂无有效曲目";
+      }
+      return null;
+    },
+    [trackIds, playlistById, resolvePlaylistItems, tracks],
+  );
+
+  // A playlist that vanished between sessions disables its tasks but keeps them
+  // editable, rather than silently executing a different action.
+  useEffect(() => {
+    let changed = false;
+    const next = scheduleStoreRef.current.schedules.map((schedule) => {
+      if (scheduleActionOf(schedule) !== "play-playlist") return schedule;
+      if (schedule.target.kind !== "playlist" || !schedule.target.playlistId) return schedule;
+      if (playlistIds.has(schedule.target.playlistId) || !schedule.enabled) return schedule;
+      changed = true;
+      return { ...schedule, enabled: false, updatedAt: Date.now() };
+    });
+    if (changed) {
+      commitScheduleStore((prev) => ({ ...prev, schedules: next }));
+      showToast("定时任务已停用", "关联歌单不存在，请编辑后重新选择歌单。");
+    }
+  }, [playlistIds, commitScheduleStore, showToast]);
+
+  const formatWhen = useCallback((ms: number) => {
     const d = new Date(ms);
-    const isToday = d.toDateString() === new Date(now).toDateString();
-    const hh = String(d.getHours()).padStart(2, "0");
-    const mm = String(d.getMinutes()).padStart(2, "0");
-    return `${isToday ? "今天" : "明天"} ${hh}:${mm}`;
+    const today = new Date(now);
+    const startToday = new Date(today.getFullYear(), today.getMonth(), today.getDate()).getTime();
+    const startTarget = new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+    const dayDiff = Math.round((startTarget - startToday) / 86_400_000);
+    const dayLabel =
+      dayDiff === 0
+        ? "今天"
+        : dayDiff === 1
+          ? "明天"
+          : dayDiff === 2
+            ? "后天"
+            : `${d.getMonth() + 1}月${d.getDate()}日 ${WEEKDAY_LABELS[d.getDay()]}`;
+    return `${dayLabel} ${pad2(d.getHours())}:${pad2(d.getMinutes())}`;
+  }, [now]);
+
+  const defaultOnceDate = (hour: number, minute: number, from: number) => {
+    const todayAt = new Date(from);
+    todayAt.setHours(hour, minute, 0, 0);
+    return localDateKey(todayAt.getTime() > from ? from : from + 86_400_000);
   };
 
-  const stopTimer = useCallback(() => {
-    taskRef.current = null;
-    setTimerTask(null);
-  }, []);
+  const startNewSchedule = useCallback(() => {
+    const base = hasCurrentTrack ? current : tracks[0] ?? null;
+    setDraft(
+      makeDefaultDraft(
+        Date.now(),
+        base ? { id: base.id, title: base.title, artist: base.artist } : null,
+      ),
+    );
+    setEditorId("new");
+    setConfirmDeleteId(null);
+  }, [current, hasCurrentTrack, tracks]);
 
-  const startTimer = (minutes?: number) => {
-    // Recompute the wall-clock deadline at confirm time so a minute boundary
-    // crossed while the sheet was open cannot schedule the past minute.
-    const deadline = minutes ? Date.now() + minutes * 60 * 1000 : nextDeadline(hour, minute);
-    const task: TimerTask = {
-      id: Date.now(),
-      action: minutes ? "pause" : "play",
-      deadline,
-      presetMinutes: minutes,
-    };
-
-    taskRef.current = task;
-    setTimerTask(task);
+  const openTimer = () => {
     setNow(Date.now());
-    setSheet(null);
+    setConfirmDeleteId(null);
+    if (scheduleStoreRef.current.schedules.length === 0) {
+      const base = tracks[0] ?? null;
+      setDraft(
+        makeDefaultDraft(
+          Date.now(),
+          base ? { id: base.id, title: base.title, artist: base.artist } : null,
+        ),
+      );
+      setEditorId("new");
+    } else {
+      setDraft(null);
+      setEditorId(null);
+    }
+  };
 
+  const beginEditSchedule = (schedule: PlaySchedule) => {
+    setDraft(scheduleToDraft(schedule));
+    setEditorId(schedule.id);
+    setConfirmDeleteId(null);
+  };
+
+  const cancelEditor = () => {
+    setDraft(null);
+    setEditorId(null);
+    setConfirmDeleteId(null);
+  };
+
+  const updateDraft = (patch: Partial<ScheduleDraft>) => {
+    setDraft((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
+
+  const updateDraftAction = (action: ScheduleAction) => {
+    setDraft((prev) => {
+      if (!prev) return prev;
+      const next: ScheduleDraft = { ...prev, action };
+      if (action === "play-track" && (!prev.trackId || !trackIds.has(prev.trackId))) {
+        const fallback = hasCurrentTrack ? current : tracks[0];
+        next.trackId = fallback?.id ?? "";
+        next.trackTitle = fallback ? `${fallback.title} · ${fallback.artist}` : "";
+      }
+      if (
+        action === "play-playlist" &&
+        (!prev.playlistId || !playlistIds.has(prev.playlistId))
+      ) {
+        const fallback = playlists[0];
+        next.playlistId = fallback?.id ?? "";
+        next.playlistName = fallback?.name ?? "";
+      }
+      // Fields that do not apply stay in the draft but are ignored on save.
+      return next;
+    });
+  };
+
+  const draftOwner = editorId && editorId !== "new" ? schedules.find((s) => s.id === editorId) ?? null : null;
+  const playlistHasValidItems = (id: string) => {
+    const playlist = playlistById.get(id);
+    return Boolean(playlist && resolvePlaylistItems(playlist, tracks).length > 0);
+  };
+  const draftErrors = useMemo(() => {
+    if (!draft) return [];
+    return validateDraft(draft, now, {
+      trackExists: draft.action !== "play-track" || trackIds.has(draft.trackId),
+      playlistExists: draft.action !== "play-playlist" || playlistIds.has(draft.playlistId),
+      playlistHasTracks:
+        draft.action !== "play-playlist" ||
+        !playlistIds.has(draft.playlistId) ||
+        playlistHasValidItems(draft.playlistId),
+    });
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [draft, now, trackIds, playlistIds, playlistById, tracks]);
+  const draftNextRun = useMemo(() => {
+    if (!draft) return null;
+    const preview = draftToSchedule(draft, {
+      id: "preview",
+      createdAt: now,
+      enabled: true,
+      updatedAt: now,
+    });
+    return nextOccurrence(preview, now);
+  }, [draft, now]);
+
+  const saveDraft = () => {
+    if (!draft) return;
+    const saveAt = Date.now();
+    const errors = validateDraft(draft, saveAt, {
+      trackExists: draft.action !== "play-track" || trackIds.has(draft.trackId),
+      playlistExists: draft.action !== "play-playlist" || playlistIds.has(draft.playlistId),
+      playlistHasTracks:
+        draft.action !== "play-playlist" ||
+        !playlistIds.has(draft.playlistId) ||
+        playlistHasValidItems(draft.playlistId),
+    });
+    if (errors.length > 0) {
+      showToast("任务还不能保存", errors[0]);
+      return;
+    }
+    const existing = editorId && editorId !== "new" ? schedules.find((s) => s.id === editorId) ?? null : null;
+    const id = existing?.id ?? createScheduleId();
+    const track = draft.action === "play-track" ? tracks.find((t) => t.id === draft.trackId) : null;
+    const targetTitle = track ? `${track.title} · ${track.artist}` : draft.trackTitle;
+    const playlist =
+      draft.action === "play-playlist" ? playlistById.get(draft.playlistId) : undefined;
+    // A one-shot that already fired/expired is disabled. Saving it with a new
+    // future date/time re-enables it without needing a separate toggle.
+    const revivedOnce =
+      Boolean(existing && !existing.enabled && existing.repeat === "once") &&
+      draft.repeat === "once" &&
+      (() => {
+        const at = draft.date ? dateAtLocal(draft.date, draft.hour, draft.minute) : null;
+        return Boolean(at && at.getTime() > saveAt);
+      })();
+    const schedule = draftToSchedule(
+      {
+        ...draft,
+        trackTitle: targetTitle,
+        playlistName: playlist?.name ?? draft.playlistName,
+      },
+      {
+        id,
+        createdAt: existing?.createdAt ?? saveAt,
+        enabled: existing ? existing.enabled || revivedOnce : true,
+        updatedAt: saveAt,
+      },
+    );
+    commitScheduleStore((prev) => {
+      // A new time/action must not be blocked by an older same-day `fired`
+      // record. Pure toggles never take this path, so they stay deduped.
+      const fired = { ...prev.fired };
+      delete fired[id];
+      return {
+        ...prev,
+        fired,
+        schedules: existing
+          ? prev.schedules.map((s) => (s.id === id ? schedule : s))
+          : [...prev.schedules, schedule],
+      };
+    });
+    setDraft(null);
+    setEditorId(null);
+    setConfirmDeleteId(null);
+    const nextRun = nextOccurrence(schedule, saveAt);
     showToast(
-      minutes ? `将在 ${minutes} 分钟后暂停播放` : `将在 ${clockLabel(deadline)} 恢复播放`,
+      existing ? "定时任务已更新" : "定时任务已保存",
+      nextRun
+        ? `${formatWhen(nextRun)} · ${SCHEDULE_ACTION_LABELS[scheduleActionOf(schedule)]}`
+        : repeatLabel(schedule),
     );
   };
 
-  // Single one-shot task: tick while a task exists or the timer sheet is open
-  // (the sheet needs a live preview), and catch up when the page is visible again.
-  useEffect(() => {
-    if (!timerTask && sheet !== "timer") return;
-
-    const tick = () => {
-      setNow(Date.now());
-
-      if (timerTask && taskRef.current === timerTask && Date.now() >= timerTask.deadline) {
-        // Clear the task before acting so a second tick cannot re-enter.
-        stopTimer();
-
-        if (timerTask.action === "pause") {
-          audioRef.current?.pause();
-          showToast("定时已到，已暂停播放");
-        } else if (!hasCurrentTrack) {
-          showToast("队列为空，无法播放");
-        } else if (audioRef.current?.paused) {
-          void handlePlay();
-        }
+  const toggleSchedule = (id: string) => {
+    const schedule = scheduleStoreRef.current.schedules.find((s) => s.id === id);
+    if (!schedule) return;
+    if (!schedule.enabled) {
+      const issue = scheduleTargetIssue(schedule);
+      if (issue) {
+        showToast("无法启用定时任务", `${issue}，请编辑后重新选择。`);
+        return;
       }
+      if (nextOccurrence({ ...schedule, enabled: true }, Date.now()) === null) {
+        showToast("无法启用单次任务", "该任务已过期，请修改为未来的时间后再启用。");
+        return;
+      }
+    }
+    commitScheduleStore((prev) => ({
+      ...prev,
+      schedules: prev.schedules.map((s) =>
+        s.id === id ? { ...s, enabled: !s.enabled, updatedAt: Date.now() } : s,
+      ),
+    }));
+  };
+
+  const deleteSchedule = (id: string) => {
+    commitScheduleStore((prev) => {
+      const fired = { ...prev.fired };
+      delete fired[id];
+      return { ...prev, schedules: prev.schedules.filter((s) => s.id !== id), fired };
+    });
+    setConfirmDeleteId(null);
+    if (editorId === id) {
+      setEditorId(null);
+      setDraft(null);
+    }
+    showToast("定时任务已删除");
+  };
+
+  const startSleep = (minutes: number) => {
+    const deadline = Date.now() + minutes * 60_000;
+    commitScheduleStore((prev) => ({ ...prev, sleep: { deadline, presetMinutes: minutes } }));
+    setNow(Date.now());
+    setSheet(null);
+    showToast(`已设置 ${minutes} 分钟后关闭播放`);
+  };
+
+  const cancelSleep = () => {
+    commitScheduleStore((prev) => ({ ...prev, sleep: null }));
+    showToast("已取消定时关闭");
+  };
+
+  const cancelPlayLimit = () => {
+    setPlayLimit(null);
+    pendingPlayRef.current = null;
+    showToast("已取消本次播放限时");
+  };
+
+  const consumePendingPlay = useCallback(() => {
+    const pending = pendingPlayRef.current;
+    if (!pending) return;
+    // A stale confirmation for a replaced track must not start a new limit.
+    if (pending.trackId !== currentIdRef.current) return;
+    pendingPlayRef.current = null;
+    if (pending.durationMinutes !== null) {
+      setPlayLimit({
+        deadline: Date.now() + pending.durationMinutes * 60_000,
+        scheduleId: pending.scheduleId,
+        minutes: pending.durationMinutes,
+      });
+    } else {
+      setPlayLimit(null);
+    }
+    showToast("定时播放已开始", `${pending.title}${pending.note ? ` · ${pending.note}` : ""}`);
+  }, [setPlayLimit, showToast]);
+
+  /** Assigned after the queue navigation callbacks exist. */
+  const queueNavRef = useRef<{ next: () => void; prev: () => void }>({
+    next: () => {},
+    prev: () => {},
+  });
+
+  const fireSchedule = useCallback(
+    async (schedule: PlaySchedule, note?: string) => {
+      const el = audioRef.current;
+      const list = tracksRefForError.current;
+      const action = scheduleActionOf(schedule);
+
+      if (action === "pause") {
+        pendingPlayRef.current = null;
+        playIntentRef.current = false;
+        el?.pause();
+        setPlayLimit(null);
+        showToast("定时任务已执行", `已暂停播放${note ? ` · ${note}` : ""}`);
+        return true;
+      }
+
+      if (action === "prev" || action === "next") {
+        if (queueTracksRef.current.length === 0) {
+          showToast("定时任务未执行", "当前队列没有可切换的曲目。");
+          return false;
+        }
+        if (action === "prev") queueNavRef.current.prev();
+        else queueNavRef.current.next();
+        showToast(
+          "定时任务已执行",
+          `${action === "prev" ? "已切到上一首" : "已切到下一首"}${note ? ` · ${note}` : ""}`,
+        );
+        return true;
+      }
+
+      if (!el) return false;
+
+      const startFromBeginning = async (track: Track, extraNote = note): Promise<boolean> => {
+        // A scheduled target always starts from the beginning, even if it is
+        // already the current track. The shared media element is reused.
+        setMode("listen");
+        if (track.id === currentIdRef.current) {
+          try {
+            el.currentTime = 0;
+          } catch {
+            /* metadata not ready yet */
+          }
+          const runPending = {
+            scheduleId: schedule.id,
+            trackId: track.id,
+            durationMinutes: schedule.durationMinutes,
+            title: track.title,
+            note: extraNote,
+          };
+          pendingPlayRef.current = runPending;
+          const ok = await handlePlay();
+          // Only settle this run's own pending; a newer task may have replaced it.
+          if (pendingPlayRef.current === runPending) {
+            if (ok) consumePendingPlay();
+            else pendingPlayRef.current = null;
+          }
+          return ok;
+        }
+        pendingPlayRef.current = {
+          scheduleId: schedule.id,
+          trackId: track.id,
+          durationMinutes: schedule.durationMinutes,
+          title: track.title,
+          note: extraNote,
+        };
+        playIntentRef.current = true;
+        setCurrentId(track.id);
+        return true;
+      };
+
+      if (action === "play-track") {
+        const target = schedule.target.kind === "track" ? schedule.target : null;
+        const track = target ? list.find((t) => t.id === target.trackId) : undefined;
+        if (!target || !track || !track.src) {
+          showToast(
+            track ? "任务曲目无法播放" : "任务曲目需要重选",
+            track
+              ? "该曲目缺少可播放的媒体来源。"
+              : `「${target?.trackTitle || "指定曲目"}」已不在队列，本次未播放。`,
+          );
+          return false;
+        }
+        // Direct track playback leaves any playlist scope.
+        setActivePlaylist(null);
+        return startFromBeginning(track);
+      }
+
+      if (action === "play-playlist") {
+        const target = schedule.target.kind === "playlist" ? schedule.target : null;
+        const playlist = target
+          ? playlistsRef.current.find((p) => p.id === target.playlistId)
+          : undefined;
+        if (!target || !playlist) {
+          showToast(
+            "任务歌单需要重选",
+            `「${target?.playlistName || "歌单"}」已不存在，本次未播放。`,
+          );
+          return false;
+        }
+        const scoped = resolvePlaylistItems(playlist, list);
+        if (scoped.length === 0) {
+          showToast(
+            "任务歌单无可播放曲目",
+            `「${playlist.name}」没有有效成员，本次未播放。`,
+          );
+          return false;
+        }
+        setActivePlaylist(playlist.id);
+        const skipped = playlist.items.length - scoped.length;
+        const playlistNote =
+          skipped > 0
+            ? `${skipped} 个失效条目已跳过${note ? ` · ${note}` : ""}`
+            : note;
+        return startFromBeginning(scoped[0], playlistNote);
+      }
+
+      // Target: whatever is current at fire time (keeps the playlist scope).
+      const currentTrack = list.find((t) => t.id === currentIdRef.current);
+      if (!currentTrack || !currentTrack.src) {
+        showToast("队列为空，无法定时播放", "请先向媒体库添加曲目。");
+        return false;
+      }
+      if (!el.paused) {
+        // Keep the current progress; only attach/replace the run limit.
+        playIntentRef.current = false;
+        pendingPlayRef.current = null;
+        if (schedule.durationMinutes !== null) {
+          setPlayLimit({
+            deadline: Date.now() + schedule.durationMinutes * 60_000,
+            scheduleId: schedule.id,
+            minutes: schedule.durationMinutes,
+          });
+        } else {
+          setPlayLimit(null);
+        }
+        showToast("定时播放已生效", `${currentTrack.title}${note ? ` · ${note}` : ""}`);
+        return true;
+      }
+      const runPending = {
+        scheduleId: schedule.id,
+        trackId: currentTrack.id,
+        durationMinutes: schedule.durationMinutes,
+        title: currentTrack.title,
+        note,
+      };
+      pendingPlayRef.current = runPending;
+      const ok = await handlePlay();
+      // Only settle this run's own pending; a newer task may have replaced it.
+      if (pendingPlayRef.current === runPending) {
+        if (ok) consumePendingPlay();
+        else pendingPlayRef.current = null;
+      }
+      return ok;
+    },
+    [
+      consumePendingPlay,
+      handlePlay,
+      resolvePlaylistItems,
+      setActivePlaylist,
+      setPlayLimit,
+      showToast,
+    ],
+  );
+
+  const firePlayScheduleRef = useRef(fireSchedule);
+  firePlayScheduleRef.current = fireSchedule;
+  const clockActiveRef = useRef(false);
+  clockActiveRef.current =
+    schedules.length > 0 || Boolean(sleep) || Boolean(playLimit) || sheet === "timer";
+
+  // One unified 1s tick + visibility/pageshow catch-up. Every occurrence is
+  // consumed before it fires, so overlapping ticks cannot double-trigger.
+  useEffect(() => {
+    const tick = () => {
+      const nowMs = Date.now();
+      if (clockActiveRef.current) setNow(nowMs);
+      const store = scheduleStoreRef.current;
+
+      // Sleep close expires first: same-instant close wins over playback.
+      let closedNow = false;
+      if (store.sleep && nowMs >= store.sleep.deadline) {
+        closedNow = true;
+        pendingPlayRef.current = null;
+        playIntentRef.current = false;
+        audioRef.current?.pause();
+        setPlayLimit(null);
+        commitScheduleStore((prev) => (prev.sleep ? { ...prev, sleep: null } : prev));
+        showToast("定时关闭已到，已暂停播放");
+      }
+
+      const limit = playLimitRef.current;
+      if (limit && nowMs >= limit.deadline) {
+        pendingPlayRef.current = null;
+        playIntentRef.current = false;
+        audioRef.current?.pause();
+        setPlayLimit(null);
+        if (!closedNow) showToast("本次播放限时已到，已暂停播放");
+      }
+
+      const { due, missed } = collectDue(store.schedules, store.fired, nowMs);
+
+      if (missed.length > 0) {
+        commitScheduleStore((prev) => {
+          const fired = { ...prev.fired };
+          const nextSchedules = prev.schedules.map((s) => {
+            if (!missed.some((m) => m.schedule.id === s.id)) return s;
+            fired[s.id] = missed.find((m) => m.schedule.id === s.id)!.key;
+            return s.repeat === "once" ? { ...s, enabled: false, updatedAt: nowMs } : s;
+          });
+          return { ...prev, fired, schedules: nextSchedules };
+        });
+      }
+
+      if (due.length === 0) return;
+
+      // Consume first, then act.
+      commitScheduleStore((prev) => {
+        const fired = { ...prev.fired };
+        const nextSchedules = prev.schedules.map((s) => {
+          const hit = due.find((d) => d.schedule.id === s.id);
+          if (!hit) return s;
+          fired[s.id] = hit.key;
+          return s.repeat === "once" ? { ...s, enabled: false, updatedAt: nowMs } : s;
+        });
+        return { ...prev, fired, schedules: nextSchedules };
+      });
+
+      if (closedNow) {
+        showToast("定时关闭优先", "到点的定时任务本次已跳过。");
+        return;
+      }
+
+      // At the same instant, a close/pause action wins; among the rest the most
+      // recently edited task wins. The id keeps ties deterministic.
+      const ordered = [...due].sort((a, b) => {
+        const priority = (entry: (typeof due)[number]) =>
+          scheduleActionOf(entry.schedule) === "pause" ? 0 : 1;
+        return (
+          priority(a) - priority(b) ||
+          b.schedule.updatedAt - a.schedule.updatedAt ||
+          a.schedule.id.localeCompare(b.schedule.id)
+        );
+      });
+      const winner = ordered[0];
+      const note =
+        ordered.length > 1
+          ? `多个任务同时到点，仅执行优先级最高的一个（另 ${ordered.length - 1} 个已跳过）`
+          : undefined;
+      void firePlayScheduleRef.current(winner.schedule, note);
     };
 
     tick();
     const intervalId = window.setInterval(tick, 1000);
-    document.addEventListener("visibilitychange", tick);
-
+    const onVisibility = () => {
+      if (document.visibilityState === "visible") tick();
+    };
+    document.addEventListener("visibilitychange", onVisibility);
+    window.addEventListener("pageshow", tick);
     return () => {
       window.clearInterval(intervalId);
-      document.removeEventListener("visibilitychange", tick);
+      document.removeEventListener("visibilitychange", onVisibility);
+      window.removeEventListener("pageshow", tick);
     };
-  }, [timerTask, sheet, stopTimer, showToast, hasCurrentTrack, handlePlay]);
+  }, [commitScheduleStore, setPlayLimit, showToast]);
 
   /* ------------------------------ queue logic ------------------------------ */
 
   const playTrack = useCallback(
-    (id: string, autoplay = true) => {
+    (id: string, autoplay = true, manual = true) => {
       setMode("listen");
+      if (manual) {
+        // Manual selection cancels the old run limit and any pending intent.
+        if (playLimitRef.current) setPlayLimit(null);
+        pendingPlayRef.current = null;
+        if (activePlaylistIdRef.current) {
+          const scope = playlistsRef.current.find((p) => p.id === activePlaylistIdRef.current);
+          if (scope && !scope.items.some((item) => item.trackId === id)) {
+            setActivePlaylist(null);
+          }
+        }
+      }
       if (id === currentIdRef.current) {
         // Re-selecting the same track must also (re)start playback.
         if (autoplay) void handlePlay();
@@ -1263,18 +1939,22 @@ export default function Prototype() {
       playIntentRef.current = autoplay;
       setCurrentId(id);
     },
-    [handlePlay],
+    [handlePlay, setActivePlaylist, setPlayLimit],
   );
 
   const goNext = useCallback(
     (auto = false) => {
-      if (tracks.length === 0) return;
-      if (auto && playMode === "normal" && currentIndex === tracks.length - 1) {
-        // Normal mode ends at the last track; the media has already ended.
+      const queue = queueTracksRef.current;
+      if (queue.length === 0) return;
+      const index = Math.max(0, queue.findIndex((t) => t.id === currentIdRef.current));
+      if (auto && playMode === "normal" && index === queue.length - 1) {
+        // Normal mode ends at the last track of the active scope; only the
+        // current run's limit is cleared, never the independent sleep timer.
         setPlaying(false);
+        if (playLimitRef.current) setPlayLimit(null);
         return;
       }
-      if (auto && (playMode === "repeat-one" || tracks.length === 1)) {
+      if (auto && (playMode === "repeat-one" || queue.length === 1)) {
         // Natural end in repeat-one, or a single-item queue: restart in place.
         const el = audioRef.current;
         if (el) {
@@ -1288,23 +1968,243 @@ export default function Prototype() {
         return;
       }
       let nextIndex: number;
-      if (playMode === "shuffle" && tracks.length > 1) {
+      if (playMode === "shuffle" && queue.length > 1) {
         // Pick a non-zero offset so the next track always differs from current.
-        const offset = 1 + Math.floor(Math.random() * (tracks.length - 1));
-        nextIndex = (currentIndex + offset) % tracks.length;
+        const offset = 1 + Math.floor(Math.random() * (queue.length - 1));
+        nextIndex = (index + offset) % queue.length;
       } else {
-        nextIndex = (currentIndex + 1) % tracks.length;
+        nextIndex = (index + 1) % queue.length;
       }
-      playTrack(tracks[nextIndex].id, true);
+      // Automatic advance must not clear the scheduled run limit.
+      playTrack(queue[nextIndex].id, true, !auto);
     },
-    [tracks, currentIndex, playMode, playTrack, handlePlay],
+    [playMode, playTrack, handlePlay, setPlayLimit],
   );
 
   const goPrev = useCallback(() => {
-    if (tracks.length === 0) return;
-    const prevIndex = (currentIndex - 1 + tracks.length) % tracks.length;
-    playTrack(tracks[prevIndex].id, true);
-  }, [currentIndex, tracks, playTrack]);
+    const queue = queueTracksRef.current;
+    if (queue.length === 0) return;
+    const index = Math.max(0, queue.findIndex((t) => t.id === currentIdRef.current));
+    const prevIndex = (index - 1 + queue.length) % queue.length;
+    playTrack(queue[prevIndex].id, true, true);
+  }, [playTrack]);
+
+  queueNavRef.current = {
+    next: () => goNext(false),
+    prev: goPrev,
+  };
+
+  /** Library/direct selection leaves any playlist scope before playing. */
+  const playFromLibrary = useCallback(
+    (id: string) => {
+      setActivePlaylist(null);
+      playTrack(id);
+    },
+    [playTrack, setActivePlaylist],
+  );
+
+  const playPlaylistNow = useCallback(
+    (playlistId: string): boolean => {
+      const playlist = playlistsRef.current.find((p) => p.id === playlistId);
+      if (!playlist) {
+        showToast("歌单不存在", "请返回歌单列表重新选择。");
+        return false;
+      }
+      const scoped = resolvePlaylistItems(playlist, tracksRefForError.current);
+      if (scoped.length === 0) {
+        showToast("歌单没有可播放的曲目", `「${playlist.name}」的有效成员为空。`);
+        return false;
+      }
+      setActivePlaylist(playlist.id);
+      setMode("listen");
+      const first = scoped[0];
+      if (first.id === currentIdRef.current) {
+        if (playLimitRef.current) setPlayLimit(null);
+        pendingPlayRef.current = null;
+        playIntentRef.current = false;
+        const el = audioRef.current;
+        if (el) {
+          try {
+            el.currentTime = 0;
+          } catch {
+            /* metadata not ready yet */
+          }
+        }
+        void handlePlay();
+      } else {
+        playTrack(first.id);
+      }
+      const skipped = playlist.items.length - scoped.length;
+      showToast(
+        "正在播放歌单",
+        `${playlist.name} · ${scoped.length} 首${skipped > 0 ? ` · 已跳过 ${skipped} 个失效条目` : ""}`,
+      );
+      return true;
+    },
+    [handlePlay, playTrack, resolvePlaylistItems, setActivePlaylist, setPlayLimit, showToast],
+  );
+
+  /* ----------------------------- playlist CRUD ----------------------------- */
+
+  const openPlaylistManager = useCallback(
+    (forSchedule = false, startNew = false) => {
+      keyboard.hide();
+      setPlaylistPickForSchedule(forSchedule);
+      setPlaylistEditor(
+        startNew ? { id: null, name: "", items: [], confirmDelete: false } : null,
+      );
+      setSheet("playlists");
+    },
+    [keyboard],
+  );
+
+  const startNewPlaylist = () => {
+    setPlaylistEditor({ id: null, name: "", items: [], confirmDelete: false });
+  };
+
+  const beginEditPlaylist = (playlist: Playlist) => {
+    setPlaylistEditor({
+      id: playlist.id,
+      name: playlist.name,
+      items: playlist.items.map((item) => ({ ...item })),
+      confirmDelete: false,
+    });
+  };
+
+  const updatePlaylistEditor = (patch: Partial<PlaylistEditorState>) => {
+    setPlaylistEditor((prev) => (prev ? { ...prev, ...patch } : prev));
+  };
+
+  const togglePlaylistItem = (track: Track) => {
+    setPlaylistEditor((prev) => {
+      if (!prev) return prev;
+      const exists = prev.items.some((item) => item.trackId === track.id);
+      if (exists) {
+        return { ...prev, items: prev.items.filter((item) => item.trackId !== track.id) };
+      }
+      // Re-adding a reloaded local track replaces its "reselect" placeholder.
+      const items = prev.items.filter(
+        (item) => item.trackId !== "" || item.title !== track.title,
+      );
+      return { ...prev, items: [...items, { trackId: track.id, title: track.title }] };
+    });
+  };
+
+  const movePlaylistItem = (index: number, delta: -1 | 1) => {
+    setPlaylistEditor((prev) => {
+      if (!prev) return prev;
+      const target = index + delta;
+      if (target < 0 || target >= prev.items.length) return prev;
+      const items = [...prev.items];
+      const [moved] = items.splice(index, 1);
+      items.splice(target, 0, moved);
+      return { ...prev, items };
+    });
+  };
+
+  const removePlaylistItem = (index: number) => {
+    setPlaylistEditor((prev) =>
+      prev ? { ...prev, items: prev.items.filter((_, i) => i !== index) } : prev,
+    );
+  };
+
+  const savePlaylistEditor = () => {
+    const editor = playlistEditor;
+    if (!editor) return;
+    const name = editor.name.trim();
+    if (!name) {
+      showToast("请填写歌单名", "歌单名最多 60 个字符。");
+      return;
+    }
+    const now = Date.now();
+    const existing = playlistStoreRef.current.playlists.find((p) => p.id === editor.id);
+    const id = existing?.id ?? createPlaylistId();
+    const playlist: Playlist = {
+      id,
+      name: name.slice(0, 60),
+      items: editor.items.map((item) => ({ ...item })),
+      createdAt: existing?.createdAt ?? now,
+      updatedAt: now,
+    };
+    commitPlaylistStore((prev) => ({
+      ...prev,
+      playlists: existing
+        ? prev.playlists.map((entry) => (entry.id === id ? playlist : entry))
+        : [...prev.playlists, playlist],
+    }));
+    // Editing the active scope keeps playing, but leaving the current track's
+    // membership exits the scope without interrupting the media element.
+    if (activePlaylistIdRef.current === id) {
+      const members = new Set(playlist.items.map((item) => item.trackId));
+      if (!members.has(currentIdRef.current)) setActivePlaylist(null);
+    }
+    if (playlistPickForSchedule) {
+      updateDraft({ playlistId: id, playlistName: playlist.name });
+      setPlaylistPickForSchedule(false);
+      setPlaylistEditor(null);
+      keyboard.hide();
+      setSheet("timer");
+      showToast("已选择歌单", playlist.name);
+      return;
+    }
+    setPlaylistEditor(null);
+    showToast(existing ? "歌单已更新" : "歌单已创建", `${playlist.name} · ${playlist.items.length} 首`);
+  };
+
+  const selectPlaylistForSchedule = (playlist: Playlist) => {
+    updateDraft({ playlistId: playlist.id, playlistName: playlist.name });
+    setPlaylistPickForSchedule(false);
+    setPlaylistEditor(null);
+    keyboard.hide();
+    setSheet("timer");
+    showToast("已选择歌单", playlist.name);
+  };
+
+  const playlistAffectedCount = (plid: string | null) =>
+    plid
+      ? schedules.filter(
+          (schedule) =>
+            scheduleActionOf(schedule) === "play-playlist" &&
+            schedule.target.kind === "playlist" &&
+            schedule.target.playlistId === plid,
+        ).length
+      : 0;
+
+  const deletePlaylist = (plid: string) => {
+    const affected = schedules.filter(
+      (schedule) =>
+        scheduleActionOf(schedule) === "play-playlist" &&
+        schedule.target.kind === "playlist" &&
+        schedule.target.playlistId === plid,
+    );
+    const now = Date.now();
+    commitPlaylistStore((prev) => ({
+      ...prev,
+      playlists: prev.playlists.filter((playlist) => playlist.id !== plid),
+    }));
+    if (affected.length > 0) {
+      commitScheduleStore((prev) => ({
+        ...prev,
+        schedules: prev.schedules.map((schedule) =>
+          schedule.target.kind === "playlist" && schedule.target.playlistId === plid
+            ? { ...schedule, enabled: false, updatedAt: now }
+            : schedule,
+        ),
+      }));
+    }
+    if (activePlaylistIdRef.current === plid) setActivePlaylist(null);
+    if (draft?.action === "play-playlist" && draft.playlistId === plid) {
+      // Keep the draft; validation asks the user to reselect.
+      updateDraft({ playlistId: "", playlistName: "" });
+    }
+    setPlaylistEditor(null);
+    showToast(
+      "歌单已删除",
+      affected.length > 0
+        ? `已停用 ${affected.length} 个关联定时任务，可编辑后重新选择歌单。`
+        : undefined,
+    );
+  };
 
   const toggleFavorite = (id: string) => {
     setFavorites((prev) => {
@@ -1337,8 +2237,12 @@ export default function Prototype() {
       });
       if (options?.autoplayFirst !== false) {
         setFilter("all");
-        // User-added files start immediately; imported video defaults to 只听.
+        // User-added files start immediately and leave any playlist scope.
         setMode("listen");
+        setActivePlaylist(null);
+        // A direct user play replaces the previous scheduled run/intent.
+        if (playLimitRef.current) setPlayLimit(null);
+        pendingPlayRef.current = null;
         const first = fresh[0];
         if (first.id === currentIdRef.current) {
           void handlePlayRef.current();
@@ -1349,7 +2253,7 @@ export default function Prototype() {
         showToast(`已添加 ${fresh.length} 首`, first.title);
       }
     },
-    [showToast],
+    [showToast, setActivePlaylist, setPlayLimit],
   );
 
   useEffect(() => {
@@ -1552,13 +2456,9 @@ export default function Prototype() {
       setTracks((prev) => [...prev, sample]);
     }
     setSheet(null);
-    setMode("listen");
-    if (sample.id === currentIdRef.current) {
-      void handlePlay();
-    } else {
-      playIntentRef.current = true;
-      setCurrentId(sample.id);
-    }
+    // Reuse the library play path: leaves any playlist scope and clears the
+    // pending intent plus play limit.
+    playFromLibrary(sample.id);
     showToast("已加入内置演示", sample.title);
   };
 
@@ -1971,11 +2871,23 @@ export default function Prototype() {
       });
     };
     const onPlay = () => setPlaying(true);
+    const onPlaying = () => {
+      // Actual playback started: only now may a scheduled limit begin.
+      consumePendingPlay();
+    };
     const onPause = () => setPlaying(false);
     const onEnded = () => goNext(true);
     const onError = () => {
       if (!el.getAttribute("src")) return;
       setPlaying(false);
+      // A failed load must not let a stale intent start the next track, and
+      // only a pending task for the failed track may be discarded.
+      playIntentRef.current = false;
+      const pending = pendingPlayRef.current;
+      if (pending && pending.trackId === currentIdRef.current) {
+        pendingPlayRef.current = null;
+        showToast("定时播放未能开始", "目标曲目无法播放，请检查媒体来源。");
+      }
       const failedId = currentIdRef.current;
       const failedTrack = tracksRefForError.current.find((t) => t.id === failedId);
       if (failedTrack?.kind === "baidu" && failedTrack.baiduSessionId) {
@@ -2023,6 +2935,7 @@ export default function Prototype() {
     el.addEventListener("loadedmetadata", onMeta);
     el.addEventListener("durationchange", onMeta);
     el.addEventListener("play", onPlay);
+    el.addEventListener("playing", onPlaying);
     el.addEventListener("pause", onPause);
     el.addEventListener("ended", onEnded);
     el.addEventListener("error", onError);
@@ -2031,11 +2944,12 @@ export default function Prototype() {
       el.removeEventListener("loadedmetadata", onMeta);
       el.removeEventListener("durationchange", onMeta);
       el.removeEventListener("play", onPlay);
+      el.removeEventListener("playing", onPlaying);
       el.removeEventListener("pause", onPause);
       el.removeEventListener("ended", onEnded);
       el.removeEventListener("error", onError);
     };
-  }, [goNext, resetBaiduSession, showToast]);
+  }, [goNext, resetBaiduSession, consumePendingPlay, showToast]);
 
   // Keep duration in sync if the track record carries a known length.
   useEffect(() => {
@@ -2054,43 +2968,54 @@ export default function Prototype() {
   };
 
   const removeTrack = async (id: string) => {
-    const track = tracks.find(t => t.id === id);
+    const track = tracksRefForError.current.find((t) => t.id === id);
     if (track && track.kind in shareLabels) {
       try { await removeImport(id); }
       catch { showToast("移除下载失败，请重试。"); return; }
     }
-    setTracks((prev) => {
-      const idx = prev.findIndex((t) => t.id === id);
-      const next = prev.filter((t) => t.id !== id);
-      const removed = prev[idx];
-      if (removed?.blobUrl) {
-        URL.revokeObjectURL(removed.blobUrl);
-        objectUrlsRef.current.delete(removed.blobUrl);
-      }
-      setFavorites((fav) => {
-        if (!fav.has(id)) return fav;
-        const n = new Set(fav);
-        n.delete(id);
-        return n;
-      });
-      if (id === currentId) {
-        if (next.length > 0) {
-          setCurrentId(next[Math.min(idx, next.length - 1)].id);
-        } else {
-          // Queue emptied: stop the shared element and clear stale state.
-          playIntentRef.current = false;
-          setCurrentId("");
-          setPlaying(false);
-          const el = audioRef.current;
-          if (el) {
-            el.pause();
-            el.removeAttribute("src");
-            el.load();
-          }
+    // Read the latest queue/current track after the await: the user may have
+    // switched tracks while the download was being removed.
+    const latest = tracksRefForError.current;
+    const idx = latest.findIndex((t) => t.id === id);
+    const removed = idx >= 0 ? latest[idx] : undefined;
+    const next = idx >= 0 ? latest.filter((t) => t.id !== id) : latest;
+
+    // Side-effect-free update; removal side effects run outside the updater.
+    setTracks((prev) => (prev.some((t) => t.id === id) ? prev.filter((t) => t.id !== id) : prev));
+    setFavorites((fav) => {
+      if (!fav.has(id)) return fav;
+      const n = new Set(fav);
+      n.delete(id);
+      return n;
+    });
+    if (removed?.blobUrl) {
+      objectUrlsRef.current.delete(removed.blobUrl);
+      URL.revokeObjectURL(removed.blobUrl);
+    }
+
+    if (currentIdRef.current === id) {
+      // The tracked run dies with its track; an independent sleep timer does not.
+      pendingPlayRef.current = null;
+      playIntentRef.current = false;
+      if (playLimitRef.current) setPlayLimit(null);
+      // The removed track can no longer be an active playlist member; leave
+      // the scope but keep whatever the player was doing.
+      if (activePlaylistIdRef.current) setActivePlaylist(null);
+      if (next.length > 0) {
+        const fallbackIdx = Math.min(Math.max(idx, 0), next.length - 1);
+        setCurrentId(next[fallbackIdx].id);
+      } else {
+        // Queue emptied: stop the shared element and clear stale state.
+        setCurrentId("");
+        setPlaying(false);
+        const el = audioRef.current;
+        if (el) {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
         }
       }
-      return next;
-    });
+    }
   };
 
   const openSheet = (name: SheetName) => {
@@ -2114,6 +3039,74 @@ export default function Prototype() {
       return true;
     });
   }, [tracks, filter, favorites, libraryQuery]);
+
+  const upcomingPlay = useMemo(() => {
+    let best: { schedule: PlaySchedule; at: number } | null = null;
+    for (const schedule of schedules) {
+      // The home badge advertises the nearest task that can actually run.
+      if (scheduleTargetIssue(schedule)) continue;
+      const at = nextOccurrence(schedule, now);
+      if (at !== null && (!best || at < best.at)) best = { schedule, at };
+    }
+    return best;
+  }, [schedules, now, scheduleTargetIssue]);
+
+  // The home badge shows the action that takes effect soonest; a close/limit
+  // wins a tie with a play plan.
+  const timerBadge = useMemo(() => {
+    const candidates: { at: number; priority: number; text: string; label: string }[] = [];
+    if (upcomingPlay) {
+      const d = new Date(upcomingPlay.at);
+      candidates.push({
+        at: upcomingPlay.at,
+        priority: 1,
+        text: `${pad2(d.getHours())}:${pad2(d.getMinutes())}`,
+        label: SCHEDULE_ACTION_LABELS[scheduleActionOf(upcomingPlay.schedule)],
+      });
+    }
+    if (sleep) {
+      candidates.push({
+        at: sleep.deadline,
+        priority: 0,
+        text: formatTime(Math.max(0, Math.ceil((sleep.deadline - now) / 1000))),
+        label: "定时关闭",
+      });
+    }
+    if (playLimit) {
+      candidates.push({
+        at: playLimit.deadline,
+        priority: 0,
+        text: formatTime(Math.max(0, Math.ceil((playLimit.deadline - now) / 1000))),
+        label: "播放限时",
+      });
+    }
+    candidates.sort((a, b) => a.at - b.at || a.priority - b.priority);
+    return candidates[0] ?? null;
+  }, [upcomingPlay, sleep, playLimit, now]);
+
+  const sleepRemaining = sleep ? Math.max(0, Math.ceil((sleep.deadline - now) / 1000)) : 0;
+  const limitRemaining = playLimit ? Math.max(0, Math.ceil((playLimit.deadline - now) / 1000)) : 0;
+
+  const orderedSchedules = useMemo(
+    () =>
+      [...schedules].sort(
+        (a, b) =>
+          Number(b.enabled) - Number(a.enabled) ||
+          a.hour - b.hour ||
+          a.minute - b.minute ||
+          a.id.localeCompare(b.id),
+      ),
+    [schedules],
+  );
+  const enabledScheduleCount = schedules.filter((s) => s.enabled).length;
+  const todayKey = localDateKey(now);
+  const dateOptions = useMemo(() => buildDateOptions(Date.now(), 60), [todayKey]);
+  const draftTrackMissing =
+    draft?.action === "play-track" && draft.trackId !== "" && !trackIds.has(draft.trackId);
+  const draftPlaylistMissing =
+    draft?.action === "play-playlist" &&
+    draft.playlistId !== "" &&
+    !playlistIds.has(draft.playlistId);
 
   const availableH =
     device.geometry.screen.height - (device.platform === "android" ? device.geometry.safeArea.bottom : 0);
@@ -2326,17 +3319,9 @@ export default function Prototype() {
           <button type="button" className="ty-secondary-btn" onClick={() => openSheet("timer")}>
             <span className="ty-secondary-icon">
               <Timer size={27} weight="regular" />
-              {timerTask ? (
-                <span className="ty-secondary-badge">
-                  {timerTask.action === "play"
-                    ? clockLabel(timerTask.deadline).slice(-5)
-                    : formatTime(remaining)}
-                </span>
-              ) : null}
+              {timerBadge ? <span className="ty-secondary-badge">{timerBadge.text}</span> : null}
             </span>
-            <span className="ty-secondary-label">
-              {!timerTask ? "定时" : timerTask.action === "play" ? "定时播放" : "定时关闭"}
-            </span>
+            <span className="ty-secondary-label">{timerBadge ? timerBadge.label : "定时"}</span>
           </button>
           <button type="button" className="ty-secondary-btn" onClick={() => openSheet("speed")}>
             <span className="ty-secondary-value">{Number.isInteger(rate) ? rate.toFixed(1) : rate}x</span>
@@ -2417,6 +3402,9 @@ export default function Prototype() {
           <button type="button" className="ty-chip ty-chip-add" onClick={() => setSheet("add")}>
             <Plus size={14} weight="bold" /> 添加资源
           </button>
+          <button type="button" className="ty-chip" onClick={() => openPlaylistManager(false)}>
+            <ListChecks size={13} /> 歌单 {playlists.length}
+          </button>
         </div>
 
         <div className="ty-source-grid">
@@ -2447,7 +3435,7 @@ export default function Prototype() {
                 return (
                   <li key={t.id}>
                     <div className={`ty-track-row${active ? " is-active" : ""}`}>
-                      <button type="button" className="ty-track-main" onClick={() => { playTrack(t.id); setSheet(null); }}>
+                      <button type="button" className="ty-track-main" onClick={() => { playFromLibrary(t.id); setSheet(null); }}>
                         <span className="ty-track-index">
                           {active && playing ? <Pause size={13} weight="fill" /> : active ? <WaveformIcon size={14} weight="bold" /> : <CaretRight size={14} weight="fill" />}
                         </span>
@@ -2882,15 +3870,22 @@ export default function Prototype() {
       {/* Timer */}
       <BottomSheet
         open={sheet === "timer"}
-        onOpenChange={(o) => setSheet(o ? "timer" : null)}
+        onOpenChange={(o) => {
+          if (o) openSheet("timer");
+          else {
+            setSheet(null);
+            cancelEditor();
+          }
+        }}
         title="定时"
         description={
-          timerTask
-            ? timerTask.action === "play"
-              ? `${clockLabel(timerTask.deadline)} 播放`
-              : `剩余 ${formatTime(remaining)} 后暂停`
-            : "设置定时播放或定时关闭"
+          sleep
+            ? `定时关闭剩余 ${formatTime(sleepRemaining)}`
+            : schedules.length > 0
+              ? `${enabledScheduleCount} / ${schedules.length} 个定时任务已启用`
+              : "设置定时任务或定时关闭"
         }
+        snap={0.86}
       >
         <div className="ty-tabs ty-timer-tabs" role="tablist">
           <button
@@ -2900,7 +3895,7 @@ export default function Prototype() {
             aria-selected={timerAction === "play"}
             onClick={() => setTimerAction("play")}
           >
-            定时播放
+            定时任务
           </button>
           <button
             type="button"
@@ -2913,78 +3908,542 @@ export default function Prototype() {
           </button>
         </div>
 
-        {timerAction === "play" ? (
-          <div className="ty-timer-play">
-            <div className="ty-timer-picker">
-              <label className="ty-timer-picker-item">
-                <select
-                  value={hour}
-                  aria-label="小时"
-                  onChange={(e) => setHour(Number(e.target.value))}
-                >
-                  {Array.from({ length: 24 }, (_, i) => (
-                    <option key={i} value={i}>
-                      {String(i).padStart(2, "0")}
-                    </option>
-                  ))}
-                </select>
-              </label>
-              <span className="ty-timer-picker-colon" aria-hidden="true">
-                :
-              </span>
-              <label className="ty-timer-picker-item">
-                <select
-                  value={minute}
-                  aria-label="分钟"
-                  onChange={(e) => setMinute(Number(e.target.value))}
-                >
-                  {Array.from({ length: 60 }, (_, i) => (
-                    <option key={i} value={i}>
-                      {String(i).padStart(2, "0")}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            </div>
-            <button type="button" className="ty-primary-block" onClick={() => startTimer()}>
-              {clockLabel(playDeadline)} 播放
-            </button>
-            <p className="ty-sheet-note">
-              请保持页面打开。到点将续播当时选中的曲目，浏览器可能限制自动播放。
-            </p>
-          </div>
-        ) : (
-          <div className="ty-option-grid ty-timer-presets">
-            {TIMER_OPTIONS.map((m) => {
-              const active = timerTask?.action === "pause" && timerTask.presetMinutes === m;
-              return (
-                <button
-                  key={m}
-                  type="button"
-                  className={`ty-option-card${active ? " is-active" : ""}`}
-                  onClick={() => startTimer(m)}
-                >
-                  <ClockCountdown size={22} />
-                  <strong>{m} 分钟</strong>
-                  {active ? <Check size={15} weight="bold" className="ty-option-check" /> : null}
+        {sleep || playLimit ? (
+          <div className="ty-timer-status">
+            {sleep ? (
+              <div className="ty-timer-status-row">
+                <span className="ty-timer-status-icon">
+                  <ClockCountdown size={18} />
+                </span>
+                <span className="ty-timer-status-text">
+                  <span>定时关闭</span>
+                  <strong>剩余 {formatTime(sleepRemaining)}</strong>
+                </span>
+                <button type="button" className="ty-timer-status-cancel" onClick={cancelSleep}>
+                  取消
                 </button>
-              );
-            })}
+              </div>
+            ) : null}
+            {playLimit ? (
+              <div className="ty-timer-status-row">
+                <span className="ty-timer-status-icon is-limit">
+                  <Timer size={18} />
+                </span>
+                <span className="ty-timer-status-text">
+                  <span>本次播放限时</span>
+                  <strong>剩余 {formatTime(limitRemaining)}</strong>
+                </span>
+                <button type="button" className="ty-timer-status-cancel" onClick={cancelPlayLimit}>
+                  取消
+                </button>
+              </div>
+            ) : null}
+          </div>
+        ) : null}
+
+        {timerAction === "play" ? (
+          draft && editorId ? (
+            <div className="ty-sched-editor">
+              <div className="ty-sched-editor-head">
+                <h3>{editorId === "new" ? "新增定时任务" : "编辑定时任务"}</h3>
+                <button type="button" className="ty-sched-text-btn" onClick={cancelEditor}>
+                  取消
+                </button>
+              </div>
+
+              <div className="ty-sched-editor-scroll-shell">
+                <MobileScroll className="ty-sheet-scroll ty-sched-scroll">
+                  <div className="ty-sched-editor-fields">
+                    <div className="ty-sched-field">
+                      <span className="ty-sched-label">时间</span>
+                      <div className="ty-timer-picker ty-sched-picker">
+                        <label className="ty-timer-picker-item">
+                          <select
+                            value={draft.hour}
+                            aria-label="小时"
+                            onChange={(e) => updateDraft({ hour: Number(e.target.value) })}
+                          >
+                            {Array.from({ length: 24 }, (_, i) => (
+                              <option key={i} value={i}>
+                                {pad2(i)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                        <span className="ty-timer-picker-colon" aria-hidden="true">
+                          :
+                        </span>
+                        <label className="ty-timer-picker-item">
+                          <select
+                            value={draft.minute}
+                            aria-label="分钟"
+                            onChange={(e) => updateDraft({ minute: Number(e.target.value) })}
+                          >
+                            {Array.from({ length: 60 }, (_, i) => (
+                              <option key={i} value={i}>
+                                {pad2(i)}
+                              </option>
+                            ))}
+                          </select>
+                        </label>
+                      </div>
+                    </div>
+
+                    <div className="ty-sched-field">
+                      <span className="ty-sched-label">执行动作</span>
+                      <div className="ty-sched-actions" role="group" aria-label="执行动作">
+                        {SCHEDULE_ACTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={draft.action === opt.value ? "is-active" : ""}
+                            aria-pressed={draft.action === opt.value}
+                            onClick={() => updateDraftAction(opt.value)}
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                      {draft.action === "play-track" ? (
+                        <>
+                          <select
+                            className="ty-sched-select"
+                            aria-label="任务目标曲目"
+                            value={draft.trackId}
+                            onChange={(e) => updateDraft({ trackId: e.target.value })}
+                          >
+                            <option value="">请选择曲目</option>
+                            {tracks.map((t) => (
+                              <option key={t.id} value={t.id}>
+                                {t.title} · {t.artist}
+                              </option>
+                            ))}
+                          </select>
+                          {draftTrackMissing ? (
+                            <p className="ty-sched-inline-warn">
+                              <WarningCircle size={14} /> 原目标曲目已不在队列，请重新选择。
+                            </p>
+                          ) : null}
+                        </>
+                      ) : null}
+                      {draft.action === "play-playlist" ? (
+                        <>
+                          <select
+                            className="ty-sched-select"
+                            aria-label="任务目标歌单"
+                            value={draft.playlistId}
+                            onChange={(e) => {
+                              const playlist = playlistById.get(e.target.value);
+                              updateDraft({
+                                playlistId: e.target.value,
+                                playlistName: playlist?.name ?? "",
+                              });
+                            }}
+                          >
+                            <option value="">请选择歌单</option>
+                            {playlists.map((playlist) => (
+                              <option key={playlist.id} value={playlist.id}>
+                                {playlist.name} · {playlist.items.length} 首
+                              </option>
+                            ))}
+                          </select>
+                          <div className="ty-sched-inline-actions">
+                            <button
+                              type="button"
+                              className="ty-sched-text-btn"
+                              onClick={() => openPlaylistManager(true, true)}
+                            >
+                              <Plus size={14} weight="bold" /> 新建歌单
+                            </button>
+                            <button
+                              type="button"
+                              className="ty-sched-text-btn"
+                              onClick={() => openPlaylistManager(true, false)}
+                            >
+                              管理歌单
+                            </button>
+                          </div>
+                          {draftPlaylistMissing ? (
+                            <p className="ty-sched-inline-warn">
+                              <WarningCircle size={14} /> 原歌单已不存在，请重新选择。
+                            </p>
+                          ) : null}
+                          {!draftPlaylistMissing && draft.playlistId && !playlistHasValidItems(draft.playlistId) ? (
+                            <p className="ty-sched-inline-warn">
+                              <WarningCircle size={14} /> 该歌单没有有效曲目，请先添加。
+                            </p>
+                          ) : null}
+                        </>
+                      ) : null}
+                    </div>
+
+                    <div className="ty-sched-field">
+                      <span className="ty-sched-label">重复</span>
+                      <div className="ty-sched-repeat" role="group" aria-label="重复规则">
+                        {REPEAT_OPTIONS.map((opt) => (
+                          <button
+                            key={opt.value}
+                            type="button"
+                            className={draft.repeat === opt.value ? "is-active" : ""}
+                            aria-pressed={draft.repeat === opt.value}
+                            onClick={() =>
+                              setDraft((prev) => {
+                                if (!prev) return prev;
+                                if (opt.value === "once") {
+                                  const at = dateAtLocal(prev.date, prev.hour, prev.minute);
+                                  if (!at || at.getTime() <= Date.now()) {
+                                    return {
+                                      ...prev,
+                                      repeat: opt.value,
+                                      date: defaultOnceDate(prev.hour, prev.minute, Date.now()),
+                                    };
+                                  }
+                                }
+                                return { ...prev, repeat: opt.value };
+                              })
+                            }
+                          >
+                            {opt.label}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
+
+                    {draft.repeat === "once" ? (
+                      <div className="ty-sched-field">
+                        <span className="ty-sched-label">日期</span>
+                        <select
+                          className="ty-sched-select"
+                          aria-label="单次播放日期"
+                          value={draft.date}
+                          onChange={(e) => updateDraft({ date: e.target.value })}
+                        >
+                          <option value="">请选择日期</option>
+                          {dateOptions.map((opt) => (
+                            <option key={opt.value} value={opt.value}>
+                              {opt.label}
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                    ) : null}
+
+                    {draft.repeat === "custom" ? (
+                      <div className="ty-sched-field">
+                        <span className="ty-sched-label">星期</span>
+                        <div className="ty-sched-weekdays" role="group" aria-label="自选星期">
+                          {[1, 2, 3, 4, 5, 6, 0].map((day) => {
+                            const active = draft.weekdays.includes(day);
+                            return (
+                              <button
+                                key={day}
+                                type="button"
+                                role="checkbox"
+                                aria-checked={active}
+                                className={active ? "is-active" : ""}
+                                onClick={() =>
+                                  setDraft((prev) => {
+                                    if (!prev) return prev;
+                                    const next = prev.weekdays.includes(day)
+                                      ? prev.weekdays.filter((d) => d !== day)
+                                      : [...prev.weekdays, day];
+                                    return { ...prev, weekdays: next };
+                                  })
+                                }
+                              >
+                                {WEEKDAY_LABELS[day]}
+                              </button>
+                            );
+                          })}
+                        </div>
+                      </div>
+                    ) : null}
+
+                    {isPlayAction(draft.action) ? (
+                    <div className="ty-sched-field">
+                      <span className="ty-sched-label">播放时长</span>
+                      <div className="ty-sched-duration" role="group" aria-label="播放时长">
+                        <button
+                          type="button"
+                          className={draft.durationMinutes === null ? "is-active" : ""}
+                          aria-pressed={draft.durationMinutes === null}
+                          onClick={() => updateDraft({ durationMinutes: null })}
+                        >
+                          不限
+                        </button>
+                        {TIMER_OPTIONS.map((m) => (
+                          <button
+                            key={m}
+                            type="button"
+                            className={draft.durationMinutes === m ? "is-active" : ""}
+                            aria-pressed={draft.durationMinutes === m}
+                            onClick={() => updateDraft({ durationMinutes: m })}
+                          >
+                            {m} 分钟
+                          </button>
+                        ))}
+                        <button
+                          type="button"
+                          className={
+                            draft.durationMinutes !== null && !TIMER_OPTIONS.includes(draft.durationMinutes)
+                              ? "is-active"
+                              : ""
+                          }
+                          aria-pressed={
+                            draft.durationMinutes !== null && !TIMER_OPTIONS.includes(draft.durationMinutes)
+                          }
+                          onClick={() =>
+                            updateDraft({
+                              durationMinutes:
+                                draft.durationMinutes !== null &&
+                                !TIMER_OPTIONS.includes(draft.durationMinutes)
+                                  ? draft.durationMinutes
+                                  : 90,
+                            })
+                          }
+                        >
+                          自定义
+                        </button>
+                      </div>
+                      {draft.durationMinutes !== null && !TIMER_OPTIONS.includes(draft.durationMinutes) ? (
+                        <div className="ty-sched-custom-duration">
+                          <select
+                            className="ty-sched-select"
+                            aria-label="自定义播放时长（分钟）"
+                            value={draft.durationMinutes}
+                            onChange={(e) => updateDraft({ durationMinutes: Number(e.target.value) })}
+                          >
+                            {Array.from({ length: 180 }, (_, i) => i + 1).map((m) => (
+                              <option key={m} value={m}>
+                                {m} 分钟
+                              </option>
+                            ))}
+                          </select>
+                        </div>
+                      ) : null}
+                    </div>
+                    ) : null}
+
+                    {draftErrors.length > 0 ? (
+                      <div className="ty-sched-preview is-error" role="alert">
+                        {draftErrors.slice(0, 2).map((error) => (
+                          <span key={error}>
+                            <WarningCircle size={14} /> {error}
+                          </span>
+                        ))}
+                      </div>
+                    ) : (
+                      <div className="ty-sched-preview" role="status">
+                        <ClockCountdown size={15} />
+                        <span>
+                          下次执行{" "}
+                          <strong>{draftNextRun ? formatWhen(draftNextRun) : "—"}</strong>
+                          {" · "}
+                          {SCHEDULE_ACTION_LABELS[draft.action]}
+                          {draft.repeat === "once" ? "（单次）" : "（重复）"}
+                        </span>
+                      </div>
+                    )}
+
+                    <p className="ty-sheet-note">
+                      <Info size={14} />
+                      <span>
+                        请保持本页打开。系统无法在后台唤醒应用，浏览器也可能拦截自动播放；到点后的提示会明确说明是否成功。
+                      </span>
+                    </p>
+                  </div>
+                </MobileScroll>
+              </div>
+
+              <button
+                type="button"
+                className="ty-primary-block"
+                onClick={saveDraft}
+                disabled={draftErrors.length > 0}
+              >
+                {editorId === "new" ? "保存任务" : "保存修改"}
+              </button>
+
+              {draftOwner ? (
+                confirmDeleteId === draftOwner.id ? (
+                  <div className="ty-sched-confirm">
+                    <span>确认删除这个任务？</span>
+                    <button type="button" className="ty-sched-confirm-danger" onClick={() => deleteSchedule(draftOwner.id)}>
+                      确认删除
+                    </button>
+                    <button type="button" onClick={() => setConfirmDeleteId(null)}>
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="ty-danger-block"
+                    onClick={() => setConfirmDeleteId(draftOwner.id)}
+                  >
+                    <Trash size={16} /> 删除任务
+                  </button>
+                )
+              ) : null}
+            </div>
+          ) : (
+            <div className="ty-sched-panel">
+              {orderedSchedules.length === 0 ? (
+                <div className="ty-empty">
+                  <ClockCountdown size={26} />
+                  <span>还没有播放计划</span>
+                </div>
+              ) : (
+                <div className="ty-sched-list-shell">
+                  <MobileScroll className="ty-sheet-scroll ty-sched-scroll">
+                    <div className="ty-sched-list">
+                      {orderedSchedules.map((item) => {
+                        const nextAt = nextOccurrence(item, now);
+                        const action = scheduleActionOf(item);
+                        const issue = scheduleTargetIssue(item);
+                        const target = item.target;
+                        const targetName =
+                          action === "play-track" && target.kind === "track"
+                            ? target.trackTitle ||
+                              tracks.find((t) => t.id === target.trackId)?.title ||
+                              "指定曲目"
+                            : action === "play-playlist" && target.kind === "playlist"
+                              ? playlistById.get(target.playlistId)?.name ||
+                                target.playlistName ||
+                                "歌单"
+                              : "";
+                        const title = targetName
+                          ? `${SCHEDULE_ACTION_LABELS[action]} · ${targetName}`
+                          : SCHEDULE_ACTION_LABELS[action];
+                        const durationLabel = isPlayAction(action)
+                          ? item.durationMinutes !== null
+                            ? `${item.durationMinutes} 分钟限时`
+                            : "不限时长"
+                          : null;
+                        return (
+                          <article
+                            key={item.id}
+                            className={`ty-sched-card${item.enabled ? "" : " is-off"}`}
+                          >
+                            <div className="ty-sched-card-top">
+                              <div className="ty-sched-card-time">
+                                <strong>
+                                  {pad2(item.hour)}:{pad2(item.minute)}
+                                </strong>
+                                <span>{repeatLabel(item)}</span>
+                              </div>
+                              <div className="ty-sched-card-actions">
+                                <button
+                                  type="button"
+                                  role="switch"
+                                  aria-checked={item.enabled}
+                                  aria-label={`${item.enabled ? "停用" : "启用"} ${pad2(item.hour)}:${pad2(item.minute)} 的任务`}
+                                  className={`ty-sched-switch${item.enabled ? " is-on" : ""}`}
+                                  onClick={() => toggleSchedule(item.id)}
+                                >
+                                  <span />
+                                </button>
+                                <button
+                                  type="button"
+                                  className="ty-sched-edit"
+                                  onClick={() => beginEditSchedule(item)}
+                                >
+                                  编辑
+                                </button>
+                              </div>
+                            </div>
+                            <div className="ty-sched-card-body">
+                              <span className="ty-sched-target-title" title={title}>
+                                {title}
+                              </span>
+                              <span>
+                                {durationLabel ? `${durationLabel} · ` : ""}
+                                {item.enabled
+                                  ? nextAt
+                                    ? `下次 ${formatWhen(nextAt)}`
+                                    : "无后续执行"
+                                  : "已停用"}
+                              </span>
+                              {issue ? (
+                                <span className="ty-sched-inline-warn">
+                                  <WarningCircle size={13} /> {issue}
+                                </span>
+                              ) : null}
+                            </div>
+                            {confirmDeleteId === item.id ? (
+                              <div className="ty-sched-confirm">
+                                <span>确认删除？</span>
+                                <button
+                                  type="button"
+                                  className="ty-sched-confirm-danger"
+                                  onClick={() => deleteSchedule(item.id)}
+                                >
+                                  确认
+                                </button>
+                                <button type="button" onClick={() => setConfirmDeleteId(null)}>
+                                  取消
+                                </button>
+                              </div>
+                            ) : (
+                              <button
+                                type="button"
+                                className="ty-sched-delete"
+                                onClick={() => setConfirmDeleteId(item.id)}
+                              >
+                                删除
+                              </button>
+                            )}
+                          </article>
+                        );
+                      })}
+                    </div>
+                  </MobileScroll>
+                </div>
+              )}
+
+              <button type="button" className="ty-primary-block ty-sched-add" onClick={startNewSchedule}>
+                <Plus size={17} weight="bold" /> 新增定时任务
+              </button>
+              <p className="ty-sheet-note">
+                <Info size={14} />
+                <span>
+                  任务只在本页打开时生效。同一时刻定时关闭或暂停优先；其余同时到点的任务仅执行最近编辑的一个。
+                </span>
+              </p>
+            </div>
+          )
+        ) : (
+          <div className="ty-sleep-panel">
+            <div className="ty-option-grid ty-timer-presets">
+              {TIMER_OPTIONS.map((m) => {
+                const active = sleep?.presetMinutes === m;
+                return (
+                  <button
+                    key={m}
+                    type="button"
+                    className={`ty-option-card${active ? " is-active" : ""}`}
+                    onClick={() => startSleep(m)}
+                  >
+                    <ClockCountdown size={22} />
+                    <strong>{m} 分钟</strong>
+                    {active ? <Check size={15} weight="bold" className="ty-option-check" /> : null}
+                  </button>
+                );
+              })}
+            </div>
+            <p className="ty-sheet-note">
+              <Info size={14} />
+              <span>
+                选择后立即替换原来的定时关闭；到点会立刻暂停播放并清除待播意图。请保持页面打开，系统无法在后台唤醒应用。
+              </span>
+            </p>
+            {sleep ? (
+              <button type="button" className="ty-danger-block" onClick={cancelSleep}>
+                <X size={16} weight="bold" /> 取消定时关闭
+              </button>
+            ) : null}
           </div>
         )}
-
-        {timerTask ? (
-          <button
-            type="button"
-            className="ty-danger-block"
-            onClick={() => {
-              stopTimer();
-              setSheet(null);
-            }}
-          >
-            <X size={16} weight="bold" /> 取消定时
-          </button>
-        ) : null}
       </BottomSheet>
 
       {/* Speed */}
@@ -3198,12 +4657,323 @@ export default function Prototype() {
         </section>
       </BottomSheet>
 
+      {/* Playlists */}
+      <BottomSheet
+        open={sheet === "playlists"}
+        onOpenChange={(o) => {
+          if (o) openPlaylistManager(playlistPickForSchedule);
+          else {
+            keyboard.hide();
+            setPlaylistEditor(null);
+            if (playlistPickForSchedule) {
+              // Closing the picker returns to the untouched timer draft.
+              setPlaylistPickForSchedule(false);
+              setSheet("timer");
+            } else {
+              setSheet(null);
+            }
+          }
+        }}
+        title={playlistEditor ? (playlistEditor.id ? "编辑歌单" : "新建歌单") : "歌单"}
+        description={
+          playlistEditor
+            ? "从媒体库多选曲目，可调整顺序"
+            : playlistPickForSchedule
+              ? "选择歌单后返回未保存的定时任务"
+              : `${playlists.length} 个歌单 · 立即播放或编辑`
+        }
+        snap={0.9}
+      >
+        {playlistEditor ? (
+          <div className="ty-playlist-editor">
+            <div className="ty-playlist-name">
+              <KeyboardInput
+                value={playlistEditor.name}
+                onChange={(e) => updatePlaylistEditor({ name: e.target.value })}
+                onBlur={() => keyboard.hide()}
+                placeholder="歌单名（必填）"
+                maxLength={60}
+                aria-label="歌单名"
+              />
+            </div>
+            <div className="ty-playlist-scroll-shell">
+              <MobileScroll className="ty-sheet-scroll ty-playlist-scroll">
+                <div className="ty-playlist-section">
+                  <p className="ty-playlist-section-title">
+                    已选曲目 {playlistEditor.items.length}
+                  </p>
+                  {playlistEditor.items.length === 0 ? (
+                    <p className="ty-playlist-empty">先从下方媒体库添加曲目。</p>
+                  ) : (
+                    <ul className="ty-playlist-items">
+                      {playlistEditor.items.map((item, index) => {
+                        const track = item.trackId
+                          ? tracks.find((t) => t.id === item.trackId)
+                          : undefined;
+                        return (
+                          <li key={`${item.trackId || "missing"}-${item.title}-${index}`}>
+                            <span className="ty-playlist-order">{index + 1}</span>
+                            <span className="ty-playlist-item-meta">
+                              <strong>{track?.title || item.title || "未知曲目"}</strong>
+                              <span>
+                                {track
+                                  ? `${track.artist} · ${track.sourceLabel}`
+                                  : "刷新后失效，请移除或从媒体库重新添加"}
+                              </span>
+                            </span>
+                            <span className="ty-playlist-item-actions">
+                              <button
+                                type="button"
+                                aria-label={`上移 ${track?.title || item.title}`}
+                                disabled={index === 0}
+                                onClick={() => movePlaylistItem(index, -1)}
+                              >
+                                上移
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`下移 ${track?.title || item.title}`}
+                                disabled={index === playlistEditor.items.length - 1}
+                                onClick={() => movePlaylistItem(index, 1)}
+                              >
+                                下移
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`移除 ${track?.title || item.title}`}
+                                onClick={() => removePlaylistItem(index)}
+                              >
+                                移除
+                              </button>
+                            </span>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+
+                <div className="ty-playlist-section">
+                  <p className="ty-playlist-section-title">从媒体库添加</p>
+                  {tracks.length === 0 ? (
+                    <p className="ty-playlist-empty">媒体库还没有曲目。</p>
+                  ) : (
+                    <ul className="ty-playlist-picks">
+                      {tracks.map((track) => {
+                        const added = playlistEditor.items.some(
+                          (item) => item.trackId === track.id,
+                        );
+                        return (
+                          <li key={track.id}>
+                            <button
+                              type="button"
+                              className={`ty-playlist-pick${added ? " is-added" : ""}`}
+                              aria-pressed={added}
+                              onClick={() => togglePlaylistItem(track)}
+                            >
+                              <span className="ty-playlist-pick-mark">
+                                {added ? <Check size={14} weight="bold" /> : <Plus size={14} weight="bold" />}
+                              </span>
+                              <TrackThumb track={track} size={36} />
+                              <span className="ty-track-meta">
+                                <span className="ty-track-title">{track.title}</span>
+                                <span className="ty-track-sub">{track.artist} · {track.sourceLabel}</span>
+                              </span>
+                            </button>
+                          </li>
+                        );
+                      })}
+                    </ul>
+                  )}
+                </div>
+              </MobileScroll>
+            </div>
+
+            <div className="ty-playlist-footer">
+              <button type="button" className="ty-primary-block" onClick={savePlaylistEditor}>
+                {playlistPickForSchedule
+                  ? playlistEditor.id
+                    ? "保存并选用"
+                    : "创建并选用"
+                  : "保存歌单"}
+              </button>
+              <div className="ty-playlist-footer-row">
+                <button
+                  type="button"
+                  className="ty-sched-text-btn"
+                  onClick={() => {
+                    keyboard.hide();
+                    setPlaylistEditor(null);
+                    if (playlistPickForSchedule) {
+                      setPlaylistPickForSchedule(false);
+                      setSheet("timer");
+                    }
+                  }}
+                >
+                  取消
+                </button>
+                {playlistEditor.id ? (
+                  playlistAffectedCount(playlistEditor.id) > 0 ? (
+                    <span className="ty-playlist-affected">
+                      {playlistAffectedCount(playlistEditor.id)} 个定时任务关联此歌单
+                    </span>
+                  ) : null
+                ) : null}
+              </div>
+              {playlistEditor.id ? (
+                playlistEditor.confirmDelete ? (
+                  <div className="ty-sched-confirm">
+                    <span>
+                      确认删除？将停用 {playlistAffectedCount(playlistEditor.id)} 个关联定时任务。
+                    </span>
+                    <button
+                      type="button"
+                      className="ty-sched-confirm-danger"
+                      onClick={() => deletePlaylist(playlistEditor.id!)}
+                    >
+                      确认删除
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updatePlaylistEditor({ confirmDelete: false })}
+                    >
+                      取消
+                    </button>
+                  </div>
+                ) : (
+                  <button
+                    type="button"
+                    className="ty-danger-block"
+                    onClick={() => updatePlaylistEditor({ confirmDelete: true })}
+                  >
+                    <Trash size={15} /> 删除歌单
+                  </button>
+                )
+              ) : null}
+            </div>
+          </div>
+        ) : (
+          <div className="ty-playlists-panel">
+            {playlistPickForSchedule ? (
+              <button
+                type="button"
+                className="ty-sched-text-btn ty-playlist-return"
+                onClick={() => {
+                  keyboard.hide();
+                  setPlaylistPickForSchedule(false);
+                  setSheet("timer");
+                }}
+              >
+                <CaretLeft size={15} weight="bold" /> 返回定时任务（保留草稿）
+              </button>
+            ) : null}
+            <div className="ty-list-shell ty-playlist-list-shell">
+              <MobileScroll className="ty-sheet-scroll">
+                {playlists.length === 0 ? (
+                  <div className="ty-empty">
+                    <ListChecks size={26} />
+                    <span>还没有歌单</span>
+                  </div>
+                ) : (
+                  <ul className="ty-playlist-list">
+                    {playlists.map((playlist) => {
+                      const validCount = resolvePlaylistItems(playlist, tracks).length;
+                      const invalidCount = playlist.items.length - validCount;
+                      const affected = playlistAffectedCount(playlist.id);
+                      return (
+                        <li key={playlist.id}>
+                          <article className={`ty-playlist-card${activePlaylistId === playlist.id ? " is-active" : ""}`}>
+                            <div className="ty-playlist-card-main">
+                              <strong>{playlist.name}</strong>
+                              <span>
+                                {validCount} 首
+                                {invalidCount > 0 ? ` · ${invalidCount} 项需重选` : ""}
+                                {affected > 0 ? ` · ${affected} 个定时任务` : ""}
+                              </span>
+                            </div>
+                            <div className="ty-playlist-card-actions">
+                              {!playlistPickForSchedule ? (
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    if (playPlaylistNow(playlist.id)) setSheet(null);
+                                  }}
+                                >
+                                  播放
+                                </button>
+                              ) : null}
+                              {playlistPickForSchedule ? (
+                                <button type="button" onClick={() => selectPlaylistForSchedule(playlist)}>
+                                  选用
+                                </button>
+                              ) : null}
+                              <button type="button" onClick={() => beginEditPlaylist(playlist)}>
+                                编辑
+                              </button>
+                            </div>
+                          </article>
+                        </li>
+                      );
+                    })}
+                  </ul>
+                )}
+              </MobileScroll>
+            </div>
+            <button type="button" className="ty-primary-block ty-sched-add" onClick={startNewPlaylist}>
+              <Plus size={17} weight="bold" /> 新建歌单
+            </button>
+            <p className="ty-sheet-note">
+              <Info size={14} />
+              <span>歌单只保存曲目引用；本地文件与网络链接刷新后需重新添加，不会误播其他曲目。</span>
+            </p>
+          </div>
+        )}
+      </BottomSheet>
+
       {/* Queue */}
-      <BottomSheet open={sheet === "queue"} onOpenChange={(o) => setSheet(o ? "queue" : null)} title="播放队列" description={`${tracks.length} 首 · ${PLAY_MODE_LABELS[playMode]}`}>
+      <BottomSheet
+        open={sheet === "queue"}
+        onOpenChange={(o) => setSheet(o ? "queue" : null)}
+        title="播放队列"
+        description={
+          activePlaylist
+            ? `歌单 · ${activePlaylist.name} · ${queueTracks.length} 首 · ${PLAY_MODE_LABELS[playMode]}`
+            : `${queueTracks.length} 首 · ${PLAY_MODE_LABELS[playMode]}`
+        }
+      >
+        <div className="ty-queue-scope">
+          {activePlaylist ? (
+            <>
+              <span className="ty-queue-scope-name" title={activePlaylist.name}>
+                <ListChecks size={16} /> {activePlaylist.name}
+              </span>
+              <button
+                type="button"
+                className="ty-queue-scope-exit"
+                onClick={() => {
+                  setActivePlaylist(null);
+                  showToast("已返回全部歌曲", "当前播放进度保持不变。");
+                }}
+              >
+                返回全部歌曲
+              </button>
+            </>
+          ) : (
+            <span className="ty-queue-scope-name">全部歌曲</span>
+          )}
+          <button type="button" className="ty-queue-playlists" onClick={() => openPlaylistManager(false)}>
+            <ListChecks size={15} /> 歌单 {playlists.length}
+          </button>
+        </div>
+        {activePlaylist && activePlaylistInvalidCount > 0 ? (
+          <p className="ty-sched-inline-warn ty-queue-scope-warn">
+            <WarningCircle size={13} /> {activePlaylistInvalidCount} 个歌单条目已失效，已跳过。
+          </p>
+        ) : null}
         <div className="ty-list-shell ty-queue-shell">
           <MobileScroll className="ty-sheet-scroll">
             <ol className="ty-queue-list">
-              {tracks.map((t, i) => {
+              {queueTracks.map((t, i) => {
                 const active = t.id === current?.id;
                 return (
                   <li key={t.id}>
@@ -3219,6 +4989,12 @@ export default function Prototype() {
                   </li>
                 );
               })}
+              {queueTracks.length === 0 ? (
+                <li className="ty-empty">
+                  <MusicNotes size={26} />
+                  <span>{activePlaylist ? "歌单暂无有效曲目" : "队列还没有曲目"}</span>
+                </li>
+              ) : null}
             </ol>
           </MobileScroll>
         </div>
