@@ -17,6 +17,7 @@
 		50B271D11FEDC1A000F3C39B /* public in Resources */ = {isa = PBXBuildFile; fileRef = 50B271D01FEDC1A000F3C39B /* public */; };
 		9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9582B6822FE993A50072D4E8 /* SceneDelegate.swift */; };
 		E10100000000000000000001 /* ShareImportPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10200000000000000000001; };
+		E101000000000000000000B2 /* BluetoothAudioPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E102000000000000000000B2; };
 		E10100000000000000000002 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10200000000000000000002; };
 		E10100000000000000000003 /* Share.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = E10200000000000000000003; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
 /* End PBXBuildFile section */
@@ -34,6 +35,7 @@
 		9582B6822FE993A50072D4E8 /* SceneDelegate.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SceneDelegate.swift; sourceTree = "<group>"; };
 		958DCC722DB07C7200EA8C5F /* debug.xcconfig */ = {isa = PBXFileReference; lastKnownFileType = text.xcconfig; name = debug.xcconfig; path = ../debug.xcconfig; sourceTree = SOURCE_ROOT; };
 		E10200000000000000000001 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareImportPlugin.swift; sourceTree = "<group>"; };
+		E102000000000000000000B2 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = BluetoothAudioPlugin.swift; sourceTree = "<group>"; };
 		E10200000000000000000002 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ShareViewController.swift; sourceTree = "<group>"; };
 		E10200000000000000000003 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = Share.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		E10200000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Share.entitlements; sourceTree = "<group>"; };
@@ -95,6 +97,7 @@
 			isa = PBXGroup;
 			children = (
 				E10200000000000000000001 /* ShareImportPlugin.swift */,
+				E102000000000000000000B2 /* BluetoothAudioPlugin.swift */,
 				E10200000000000000000004 /* Share.entitlements */,
 				9582B6822FE993A50072D4E8 /* SceneDelegate.swift */,
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
@@ -211,6 +214,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E10100000000000000000001 /* ShareImportPlugin.swift in Sources */,
+				E101000000000000000000B2 /* BluetoothAudioPlugin.swift in Sources */,
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 			);

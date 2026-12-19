@@ -5,8 +5,9 @@ import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
 
 const exec = promisify(execFile);
-const env = { PATH: process.env.PATH, LC_ALL: 'C', HOME: process.env.HOME };
+const env = { PATH: process.env.PATH, LC_ALL: 'C.UTF-8', HOME: process.env.HOME };
 const mac = /^(?:[0-9A-F]{2}:){5}[0-9A-F]{2}$/;
+const audioSink = /0000110b-0000-1000-8000-00805f9b34fb/i;
 const plain = s => s.replace(/\x1b\[[0-9;]*m/g, '');
 const run = async (command, args, signal, timeout = 4000) =>
   plain((await exec(command, args, { timeout, maxBuffer: 65536, signal, env })).stdout);
@@ -38,16 +39,73 @@ export async function inspect() {
       const candidates = devices(paired);
       speakers = (await Promise.all(candidates.slice(0, 64).map(async d => {
         const details = await run('bluetoothctl', ['info', d.address]).catch(() => '');
-        if (!/0000110b-0000-1000-8000-00805f9b34fb/i.test(details)) return null;
+        if (!/Paired:\s+yes/.test(details) || !audioSink.test(details)) return null;
         return { ...d, connected: /Connected:\s+yes/.test(details) };
       }))).filter(Boolean);
-      if (!speakers.length) issues.push('没有已配对的 A2DP 音箱，请在 NAS 上先完成配对。');
     } catch { issues.push('无法查询已配对音箱。'); }
   }
   if (bluealsa === null) issues.push('缺少 BlueALSA，请检查 bluez-alsa-utils。');
   if (bluealsa === false) issues.push('无法访问 BlueALSA，请检查服务和 audio 组权限。');
   if (!/^\s*\S*E\s+alsa\s/m.test(ffmpeg)) issues.push('需要支持 ALSA 输出的 FFmpeg。');
-  return { issues, speakers, controllers };
+  return { issues, speakers, controllers, canSearch: !!info && /Powered:\s+yes/.test(info) };
+}
+
+// Only use sightings from this scan. "devices" also includes stale BlueZ cache entries.
+export async function discover(signal) {
+  const lines = await run('bluetoothctl', ['--timeout', '10', 'scan', 'bredr'], signal, 14000)
+    .catch(error => {
+      if (error.code === 'ENOENT') throw new Error('NAS 缺少 BlueZ，请安装 bluetoothctl。');
+      if (/Discovery started|Discovering: yes/.test(error.stdout) && !error.killed) return plain(error.stdout);
+      throw new Error('搜索失败，请检查 NAS 蓝牙适配器和听屿的蓝牙权限。');
+    });
+  if (/Failed to start discovery|No default controller|NotAuthorized/i.test(lines)) {
+    throw new Error('无法开始搜索，请检查 NAS 蓝牙是否开启及听屿的蓝牙权限。');
+  }
+  const seen = new Set();
+  const start = lines.search(/Discovery started|Discovering:\s+yes/);
+  for (const line of lines.slice(Math.max(0, start)).split(/[\r\n]/)) {
+    const [, event, address] = /^\s*\[(NEW|CHG|DEL)\]\s+Device (\S+)/.exec(line) || [];
+    if (!mac.test(address)) continue;
+    if (event === 'DEL') seen.delete(address);
+    else if (seen.size < 40) seen.add(address);
+  }
+  // Before pairing, many speakers advertise their device class but no service UUIDs yet.
+  async function candidate(address) {
+    const info = await run('bluetoothctl', ['info', address], signal, 2000).catch(() => '');
+    const kind = Number(/Class:\s*(0x[\da-f]+)/i.exec(info)?.[1]);
+    if (!/Paired:\s+no/.test(info) || (!audioSink.test(info) && (kind & 0x1f00) !== 0x400 &&
+        !/Icon:\s+(audio-|headset|headphones)/i.test(info))) return null;
+    const name = /(?:Alias|Name):[ \t]+(.+)/.exec(info)?.[1]?.trim().slice(0,100) || '蓝牙音频设备';
+    return { address, name };
+  }
+  const nearby = [], addresses = [...seen];
+  while (addresses.length) {
+    signal.throwIfAborted();
+    const batch = await Promise.all(addresses.splice(0, 5).map(candidate));
+    nearby.push(...batch.filter(Boolean));
+  }
+  return nearby;
+}
+
+export async function pair(address, signal) {
+  if (!mac.test(address)) throw new Error('请重新搜索音箱。');
+  const info = () => run('bluetoothctl', ['info', address], signal)
+    .catch(() => { throw new Error('设备已不在附近，请重新搜索。'); });
+  const before = await info();
+  // Some versions of bluetoothctl remove an existing bond if "pair" is repeated.
+  if (!/Paired:\s+yes/.test(before)) {
+    if (!/Paired:\s+no/.test(before)) throw new Error('请重新搜索音箱。');
+    await run('bluetoothctl', ['--agent', 'NoInputNoOutput', 'pair', address], signal, 28000)
+      .catch(() => {});
+  }
+  for (let i = 0; i < 8; i++) {
+    signal.throwIfAborted();
+    const after = await info();
+    if (!/Paired:\s+yes/.test(after)) throw new Error('配对失败。请让音箱进入配对模式，确认无需输入 PIN 码后重试。');
+    if (audioSink.test(after)) return;
+    await sleep(400, undefined, { signal });
+  }
+  throw new Error('已配对，但未找到可播放音乐的 A2DP 服务。');
 }
 
 export async function connect(address, signal) {
@@ -55,7 +113,7 @@ export async function connect(address, signal) {
   const info = async () => run('bluetoothctl', ['info', address], signal)
     .catch(() => { throw new Error('无法访问 BlueZ，请检查蓝牙服务和适配器。'); });
   const before = await info();
-  if (!/Paired:\s+yes/.test(before) || !/0000110b-0000-1000-8000-00805f9b34fb/i.test(before)) {
+  if (!/Paired:\s+yes/.test(before) || !audioSink.test(before)) {
     throw new Error('音箱未配对或不支持 A2DP。');
   }
   if (!/Connected:\s+yes/.test(before)) {

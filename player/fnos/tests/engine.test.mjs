@@ -150,3 +150,40 @@ test('网关仅限管理员，私有文件不可访问，跨站请求拒绝，�
   const status = await (await fetch(base+'status',{headers})).json();
   assert.equal(status.schedules.length,1);
 });
+
+test('只有本次搜索的管理员可在两分钟内配对，连接成功不改动保存的输出', async t => {
+  t.mock.timers.enable({ apis: ['Date'], now: time(0) });
+  const home = temp(t);
+  writeFileSync(join(home, 'tide.m4a'), '');
+  const calls = [];
+  let ready = false;
+  const { engine, server, shutdown } = await application({ home, data: home, roots: [], audio: {
+    discover: async () => [speaker],
+    pair: async address => { calls.push('pair ' + address); },
+    connect: async address => { calls.push('connect ' + address); ready = true; },
+    inspect: async () => ({ speakers: ready ? [{ ...speaker, connected: true }] : [], issues: [] }),
+  } });
+  t.after(shutdown);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const post = (route, body = {}, user = 'a') => fetch('http://127.0.0.1:' + server.address().port + '/app/tingyu/' + route, {
+    method:'POST', headers:{'x-trim-userid':user, 'x-trim-isadmin':'true', 'x-tingyu':'1', 'content-type':'application/json'},
+    body: JSON.stringify(body),
+  });
+  const data = { address:speaker.address, pair:true };
+  assert.equal((await post('connect', data)).status, 400);
+  assert.deepEqual(await (await post('discover')).json(), [speaker]);
+  assert.equal((await post('connect', data, 'b')).status, 400);
+  assert.equal((await post('connect', { ...data, address: '00:00:00:00:00:01' })).status, 400);
+  t.mock.timers.tick(120001);
+  assert.equal((await post('connect', data)).status, 400);
+  assert.deepEqual(calls, []);
+  await post('discover');
+  assert.equal((await post('connect', data)).status, 200);
+  assert.equal((await post('connect', data)).status, 400);
+  assert.equal((await post('connect', { address: speaker.address })).status, 200);
+  assert.deepEqual(calls, ['pair ' + data.address, 'connect ' + data.address, 'connect ' + data.address]);
+  assert.equal(engine.data.speaker, null);
+  assert.equal((await post('output', { address: speaker.address, volume: 12 })).status, 200);
+  assert.deepEqual(engine.data.speaker, speaker);
+});

@@ -11,7 +11,8 @@ interface MockController {
 declare global { interface Window { __btMock: MockController } }
 
 /** 仅在浏览器内模拟 Web Bluetooth GATT 与音频输出，不接触真实硬件。 */
-function installMocks(options: { bluetooth?: boolean }) {
+type DeviceSupport = { bluetooth?: boolean; switchOutput?: boolean; enumerate?: boolean };
+function installMocks(options: DeviceSupport) {
   let lastDevice: MockDevice | null = null;
   let mediaDevices: EventTarget & { enumerateDevices: () => Promise<MediaDeviceInfo[]>; selectAudioOutput: () => Promise<MediaDeviceInfo> };
   const calls: MockCalls = { requestDevice: 0, acceptAllDevices: [], gattConnect: 0, setSinkId: [], selectAudioOutput: 0, pause: 0 };
@@ -83,11 +84,12 @@ function installMocks(options: { bluetooth?: boolean }) {
       return { ...device, toJSON: () => device } as unknown as MediaDeviceInfo;
     },
   });
+  if (options.enumerate === false) Object.defineProperty(mediaDevices, "enumerateDevices", { value: undefined });
   Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: mediaDevices });
   const sinks = new WeakMap<HTMLMediaElement, string>();
   Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
     configurable: true,
-    value: async function (this: HTMLMediaElement, sinkId: string) {
+    value: options.switchOutput === false ? undefined : async function (this: HTMLMediaElement, sinkId: string) {
       calls.setSinkId.push(sinkId);
       await Promise.resolve();
       if (ctl.failSinkId !== null && ctl.failSinkId === sinkId) throw new DOMException("mock sink failure", "NotSupportedError");
@@ -115,8 +117,8 @@ const sheet = (page: Page) => page.getByTestId("bottom-sheet");
 const activeOutput = (page: Page) => page.locator(".ty-output-rows .ty-speed-row.is-active");
 const sinkId = (page: Page) => page.evaluate(() => (document.querySelector("video") as (HTMLVideoElement & { sinkId?: string }) | null)?.sinkId ?? "");
 
-async function launch(page: Page, bluetooth = true) {
-  await page.addInitScript(installMocks, { bluetooth });
+async function launch(page: Page, support: DeviceSupport = {}) {
+  await page.addInitScript(installMocks, support);
   await page.goto("/");
   await expect(outputButton(page)).toBeVisible();
 }
@@ -190,12 +192,49 @@ test("BLE 生命周期：失败重试、重开保留、掉线重连、主动断�
   expect(calls.selectAudioOutput).toBe(0);
 });
 
-test("无 Web Bluetooth 时引导到系统蓝牙配对", async ({ page }) => {
-  await launch(page, false);
+test("无 Web Bluetooth 仍能按指引配对，返回后刷新并选择音频输出", async ({ page }) => {
+  await launch(page, { bluetooth: false });
   await openOutputSheet(page);
-  await expect(page.locator(".ty-ble-help")).toContainText("系统蓝牙设置中配对设备");
+  await expect(page.getByRole("region", { name: "连接蓝牙耳机或音箱" })).toContainText("系统蓝牙设置");
+  await expect(sheet(page)).not.toContainText(/不支持|低功耗|附近设备发现/);
   await expect(page.locator(".ty-ble-connect")).toHaveCount(0);
   await expect(page.locator(".ty-ble-retry")).toHaveCount(0);
+  await expect(page.getByRole("button", { name: "打开蓝牙设置" })).toHaveCount(0);
+  await page.evaluate(() => {
+    window.__btMock.outputs.push({ deviceId: "new", kind: "audiooutput", label: "新耳机", groupId: "g" });
+    window.dispatchEvent(new Event("focus"));
+  });
+  await page.getByRole("button", { name: "新耳机" }).click();
+  await expect(activeOutput(page)).toHaveText("新耳机");
+  await page.getByRole("button", { name: "刷新音频输出设备" }).click();
+  await expect(sheet(page)).toContainText("已刷新");
+  expect(await sinkId(page)).toBe("new");
+  expect(await page.evaluate(() => window.__btMock.calls.requestDevice)).toBe(0);
+});
+
+test("只能跟随系统输出时只显示音量和配对指引，不显示无效操作", async ({ page }) => {
+  await launch(page, { bluetooth: false, switchOutput: false });
+  await openOutputSheet(page);
+  await expect(sheet(page)).toContainText("跟随系统输出");
+  await expect(sheet(page)).toContainText("系统蓝牙设置");
+  await expect(sheet(page)).not.toContainText(/不支持|自动刷新|附近设备发现/);
+  await expect(sheet(page).getByRole("group", { name: "音频输出设备" })).toHaveCount(0);
+  await expect(sheet(page).getByRole("button", { name: /刷新|选择音频设备|查找配件|打开蓝牙设置/ })).toHaveCount(0);
+  await sheet(page).getByRole("button", { name: "静音" }).click();
+  await expect(sheet(page).getByRole("button", { name: "取消静音" })).toBeVisible();
+  await expect(sheet(page).getByRole("slider", { name: "音量" })).toHaveCSS("--vol", "0%");
+});
+
+test("只能通过选择器切换时不显示刷新，也不会因缺少列表而误报掉线", async ({ page }) => {
+  await launch(page, { bluetooth: false, enumerate: false });
+  await openOutputSheet(page);
+  await expect(page.getByRole("button", { name: "刷新音频输出设备" })).toHaveCount(0);
+  await page.getByRole("button", { name: "选择音频设备" }).click();
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  await closeOutputSheet(page);
+  await openOutputSheet(page);
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
 });
 
 test("首帧暂停、输出枚举去重、选择器授权且切换保留进度与模式", async ({ page }) => {

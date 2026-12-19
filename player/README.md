@@ -8,6 +8,14 @@
 - Android：Android Studio、JDK 21+、Android SDK 36（minSdk 24）
 - iOS：iOS 15+、完整 Xcode 26+（含 SPM 支持）
 
+## 蓝牙音频
+
+从「输出与蓝牙」进入。只有主动搜索时才会请求蓝牙权限，配对需在系统弹窗中确认。关闭面板会停止搜索，已建立的音频连接继续由系统管理。
+
+- Android 轻点「搜索附近设备」，再对目标耳机或音箱点「配对并连接」。Android 12 起请求附近设备权限，更早的系统可能还需要位置权限与定位服务。配对后系统通常会自动建立音频连接。Android 14 起可在应用内打开「选择音频输出」，更早的版本可从通知栏选择媒体输出。已有配对的设备不会被重新配对。
+- iOS 使用[系统配件选择器](https://developer.apple.com/documentation/externalaccessory/eaaccessorymanager/showbluetoothaccessorypicker(withnamefilter:completion:))搜索广播 iAP 标识的蓝牙配件。「选择音频输出」打开系统播放目标选择器，当前输出随系统更新。普通蓝牙耳机首次配对可能需要进入系统蓝牙设置。
+- 普通网页仅能选择浏览器允许访问的音频输出。低功耗蓝牙配件的连接与音乐播放分开管理。[飞牛 NAS 版](fnos/README.md)使用 NAS 的蓝牙适配器。
+
 ## 分享导入
 
 - 在抖音或小红书打开系统分享面板，选择「听屿」。Android 会直接开始导入。iOS 显示「已接收」后，回到听屿即可自动导入。也可以通过系统分享单个音频或视频文件。

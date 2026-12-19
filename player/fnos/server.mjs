@@ -12,18 +12,51 @@ export async function application({ home, data, roots, audio }) {
   const demo = realpathSync(join(home, 'tide.m4a'));
   let warnings, scanning, probing;
   let outputs = { speakers: [], issues: [], controllers: [] };
+  let discovery, radio;
+  async function bluetooth(task) {
+    if (radio) throw new Error('NAS 正在搜索或连接设备，请稍后重试。');
+    radio = new AbortController();
+    try { return await task(radio.signal); }
+    finally { radio = null; }
+  }
   async function refresh() {
     const result = await scan(roots, demo);
     engine.files = result.files;
     warnings = result.warnings;
   }
   await refresh();
-  async function post(route, body) {
+  async function post(route, body, user) {
     switch (route) {
       case '/inspect':
         probing ??= engine.audio.inspect().finally(() => { probing = null; });
         outputs = await probing;
         return outputs;
+      case '/discover': return bluetooth(async signal => {
+        discovery = null;
+        const nearby = await engine.audio.discover(signal);
+        discovery = { user, nearby, until: Date.now() + 120000 };
+        return nearby;
+      });
+      case '/connect': return bluetooth(async signal => {
+        const { address } = body;
+        if (typeof address !== 'string') throw new Error('请选择设备。');
+        if (body.pair === true) {
+          if (discovery?.user !== user || Date.now() >= discovery.until ||
+              !discovery.nearby.some(device => device.address === address)) {
+            throw new Error('请重新搜索并选择要配对的设备。');
+          }
+          await engine.audio.pair(address, signal);
+          discovery.nearby = discovery.nearby.filter(device => device.address !== address);
+        } else if (!outputs.speakers.some(device => device.address === address)) {
+          throw new Error('请重新检测已配对的音箱。');
+        }
+        await engine.audio.connect(address, signal);
+        outputs = await engine.audio.inspect();
+        if (!outputs.speakers.some(s => s.address === address && s.connected)) {
+          throw new Error('音箱连接状态发生变化，请重新检测。');
+        }
+        return outputs;
+      });
       case '/refresh':
         scanning ??= refresh().finally(() => { scanning = null; });
         await scanning;
@@ -79,7 +112,7 @@ export async function application({ home, data, roots, audio }) {
       }
       const body = JSON.parse(raw);
       if (!body || typeof body !== 'object') return json(400, {});
-      return json(200, await post(route, body));
+      return json(200, await post(route, body, req.headers['x-trim-userid']));
     } catch (e) {
       if (e.code) {
         console.error(e);
@@ -95,6 +128,7 @@ export async function application({ home, data, roots, audio }) {
   interval.unref();
   function shutdown() {
     clearInterval(interval);
+    radio?.abort();
     engine.stop();
     server.close();
     server.closeAllConnections();

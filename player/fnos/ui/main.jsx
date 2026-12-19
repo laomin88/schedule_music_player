@@ -33,30 +33,97 @@ function Modal({ title, close, children, error }) {
   </dialog>;
 }
 
-function Output({ status, info, busy, inspect, save, sample }) {
+function Output({ status, saving, save, sample }) {
   const [address, choose] = useState(status.speaker?.address || '');
   const [volume, change] = useState(status.volume);
-  const valid = info?.speakers.some(s => s.address === address);
+  const [info, setInfo] = useState(null);
+  const [nearby, setNearby] = useState(null);
+  const [operation, setOperation] = useState('');
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  const selected = info?.speakers.find(s => s.address === address);
+  const busy = saving || !!operation;
+
+  async function request(label, task) {
+    setOperation(label);
+    setError('');
+    setMessage('');
+    try { await task(); }
+    catch (e) { setError(e.message); }
+    finally { setOperation(''); }
+  }
+  function inspect() {
+    return request('正在检测 NAS 蓝牙…', async () => {
+      setNearby(null);
+      setInfo(await api('inspect', {}));
+    });
+  }
+  useEffect(() => { void inspect(); }, []);
+
+  function search() {
+    return request('NAS 正在搜索附近的音箱，约需 10 秒…', async () => {
+      setNearby(null);
+      setNearby(await api('discover', {}));
+    });
+  }
+  function connect(device, pair) {
+    return request((pair ? '正在配对并连接 ' : '正在连接 ') + device.name + '…', async () => {
+      let result;
+      try {
+        result = await api('connect', { address: device.address, pair });
+      } catch (e) {
+        // Pairing may have completed even when the playback channel isn't ready.
+        const latest = await api('inspect', {}).catch(() => null);
+        if (latest) {
+          setInfo(latest);
+          if (latest.speakers.some(s => s.address === device.address)) choose(device.address);
+        }
+        throw e;
+      }
+      setInfo(result);
+      choose(device.address);
+      setNearby(null);
+      setMessage('已连接 ' + device.name + '，保存后将用于后续播放。');
+    });
+  }
+  const candidates = nearby?.filter(d => !info.speakers.some(s => s.address === d.address));
   return <>
+    <div className="discover">
+      <div className="spread">
+        <strong><Bluetooth weight="bold"/>附近的音箱</strong>
+        <button className="primary" disabled={busy || !info?.canSearch} onClick={search}>
+          <MagnifyingGlass/>{nearby ? '重新搜索' : '搜索设备'}
+        </button>
+      </div>
+      <small>让音箱靠近 NAS 并进入配对模式。请按名称和地址末尾确认自己的设备。</small>
+      {candidates && !candidates.length && <small>没有发现新音箱，请检查音箱是否已连接到其他设备。</small>}
+      {candidates?.map(device => <div className="spread device" key={device.address}>
+        <span>{device.name}<small>{device.address.slice(-5)}</small></span>
+        <button disabled={busy} onClick={() => connect(device, true)}>配对并连接</button>
+      </div>)}
+    </div>
+    {(operation || message) && <p className="connection" role="status">{operation || message}</p>}
+    {error && <p role="alert">{error}</p>}
     <div className="spread"><strong>已配对的音箱</strong>
       <button disabled={busy} onClick={inspect}><ArrowClockwise/>重新检测</button>
     </div>
-    <select aria-label="蓝牙音箱" value={valid ? address : ''} onChange={e => choose(e.target.value)}>
-      <option value="">{info ? '请选择蓝牙音箱' : '正在检测 NAS 蓝牙…'}</option>
-      {info?.speakers.map(s => <option key={s.address} value={s.address}>{s.name} · {s.address.slice(-5)} · {s.connected ? '已连接' : '待连接'}</option>)}
-    </select>
+    {info?.speakers.length ? <div className="spread">
+      <select aria-label="蓝牙音箱" value={selected ? address : ''} disabled={busy}
+        onChange={e => { choose(e.target.value); setMessage(''); setError(''); }}>
+        <option value="">请选择蓝牙音箱</option>
+        {info.speakers.map(s => <option key={s.address} value={s.address}>{s.name} · {s.address.slice(-5)} · {s.connected ? '已连接' : '待连接'}</option>)}
+      </select>
+      {selected && !selected.connected && <button className="connect" disabled={busy} onClick={() => connect(selected, false)}>连接</button>}
+    </div> : info && <small>暂无已配对的音箱</small>}
     {!!info?.issues.length && <div className="issues">
       {info.issues.map(issue => <div key={issue}><WarningCircle/>{issue}</div>)}
-      <details><summary>怎样连接音箱？</summary>
-        在 NAS 上用 BlueZ 配对音箱，并启用 BlueALSA 的 A2DP 发送功能。音箱开机后，点「重新检测」。请勿在手机蓝牙设置中连接这台音箱。
-      </details>
     </div>}
     <label className="spread"><span><SpeakerHigh/>播放音量</span>{volume}%</label>
     <input type="range" aria-label="播放音量" min="1" max="100" value={volume} onChange={e => change(+e.target.value)}/>
     <small>保存后从下次播放生效。试听会替换当前播放，持续 5 秒，音量最高为 15%。</small>
     <footer>
-      <button disabled={!valid || busy || !!info.issues.length} onClick={() => sample(address, volume)}><Play/>保存并试听</button>
-      <button className="primary" disabled={!valid || busy} onClick={() => save(address, volume)}>保存设置</button>
+      <button disabled={!selected || busy || !!info.issues.length} onClick={() => sample(address, volume)}><Play/>保存并试听</button>
+      <button className="primary" disabled={!selected || busy} onClick={() => save(address, volume)}>保存设置</button>
     </footer>
   </>;
 }
@@ -120,7 +187,6 @@ const tabs = ['播放计划','NAS 曲库','执行记录'];
 function App() {
   const [status, setStatus] = useState(null);
   const [library, setLibrary] = useState({ tracks: [], warnings: [] });
-  const [info, setInfo] = useState(null);
   const [tab, select] = useState(0);
   const [modal, show] = useState(null);
   const [error, fail] = useState('');
@@ -145,8 +211,7 @@ function App() {
     try { await task(); } catch(e) { fail(e.message); }
     finally { lock(false); }
   }
-  const inspect = () => work(async () => setInfo(await api('inspect', {})));
-  const output = () => { open('蓝牙输出'); inspect(); };
+  const output = () => open('蓝牙输出');
   const saveOutput = (address, volume, sample) => work(async () => {
     accept(await api('output', { address, volume }));
     if (sample) accept(await api('sample', {}));
@@ -216,7 +281,7 @@ function App() {
       </section>
     </div>
     {modal && <Modal title={modal.type} close={() => open(null)} error={error}>
-      {modal.type === '蓝牙输出' ? <Output status={status} info={info} busy={busy} inspect={inspect} save={saveOutput} sample={(a,v) => saveOutput(a,v,true)}/>
+      {modal.type === '蓝牙输出' ? <Output status={status} saving={busy} save={saveOutput} sample={(a,v) => saveOutput(a,v,true)}/>
         : modal.type === '删除计划' ? <><p>删除 {pad2(modal.item.hour)}:{pad2(modal.item.minute)} 的计划？音乐文件会保留。</p>
           <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => act('plan',{ op:'delete', id:modal.item.id })}>确认删除</button></footer></>
         : <Editor item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}

@@ -24,6 +24,8 @@
 	<string>$(CURRENT_PROJECT_VERSION)</string>
 	<key>LSRequiresIPhoneOS</key>
 	<true/>
+	<key>NSBluetoothAlwaysUsageDescription</key>
+	<string>在你点击搜索时，查找和配对附近支持 iAP 的蓝牙音箱或耳机。</string>
 	<key>NSCameraUsageDescription</key>
 	<string>仅在您通过文件选择器主动拍摄视频时，才会使用相机拍摄视频并添加到播放列表；应用不会在其他任何场景访问相机。</string>
 	<key>NSMicrophoneUsageDescription</key>

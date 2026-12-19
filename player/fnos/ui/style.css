@@ -82,3 +82,10 @@ summary { font-weight:600; cursor:pointer }
   dialog { padding:18px }
   .time { font-size:26px }
 }
+.discover { background:#f7f3ff; border-radius:16px; padding:14px; margin-bottom:14px }
+.discover strong { display:flex; align-items:center; gap:6px; color:#563099 }
+.discover small { margin-top:8px; color:#66577c }
+.discover .device { border-top:1px solid #e7dcfa; margin-top:10px; padding-top:10px; font-size:14px; overflow-wrap:anywhere }
+.device small { margin:0 }
+.device button,.connect { flex-shrink:0 }
+.connection { font-size:14px; color:#5932a1; overflow-wrap:anywhere; margin:12px 0 }
