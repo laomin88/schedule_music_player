@@ -84,6 +84,9 @@ type SheetName =
 
 type TimerAction = "play" | "pause";
 
+/** 蓝牙 GATT 连接的唯一状态机。 */
+type BleStatus = "idle" | "choosing" | "connecting" | "connected" | "disconnected" | "error";
+
 /** A single scheduled task: one action at one absolute deadline. */
 interface TimerTask {
   id: number;
@@ -574,10 +577,11 @@ export default function Prototype() {
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [outputId, setOutputId] = useState<string>("");
   const [outputHint, setOutputHint] = useState("");
+  const [outputEnvHint, setOutputEnvHint] = useState("");
+  const [outputsReady, setOutputsReady] = useState(false);
   const [outputBusy, setOutputBusy] = useState(false);
-  const [outputPickerSupported, setOutputPickerSupported] = useState(false);
-  const [bleSupported, setBleSupported] = useState(false);
-  const [bleStatus, setBleStatus] = useState<"idle" | "connecting" | "connected" | "disconnected" | "error">("idle");
+  const [outputLost, setOutputLost] = useState(false);
+  const [bleStatus, setBleStatus] = useState<BleStatus>("idle");
   const [bleDeviceName, setBleDeviceName] = useState("");
   const [bleMessage, setBleMessage] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
@@ -585,10 +589,13 @@ export default function Prototype() {
 
   const audioRef = useRef<HTMLVideoElement | null>(null);
   const outputBusyRef = useRef(false);
-  const knownOutputIdsRef = useRef<Set<string> | null>(null);
+  const outputSeqRef = useRef(0);
+  const outputSelectedAtRef = useRef(0);
   const bleDeviceRef = useRef<BluetoothDeviceLike | null>(null);
   const bleListenerRef = useRef<(() => void) | null>(null);
-  const bleConnectingRef = useRef(false);
+  const bleStatusRef = useRef<BleStatus>("idle");
+  const bleRunRef = useRef(0);
+  const mountedRef = useRef(true);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
@@ -1371,7 +1378,7 @@ export default function Prototype() {
 
   const getBluetooth = useCallback((): BluetoothApiLike | null => {
     const api = (navigator as BluetoothNavigatorLike).bluetooth;
-    return window.isSecureContext && api ? api : null;
+    return window.isSecureContext && api && typeof api.requestDevice === "function" ? api : null;
   }, []);
 
   const getMediaDevices = useCallback(
@@ -1380,62 +1387,114 @@ export default function Prototype() {
     [],
   );
 
-  // 打开面板、手动刷新、页面重新可见及 devicechange 时枚举 audiooutput
-  const loadOutputs = useCallback(async () => {
+  const canSwitchOutput =
+    typeof HTMLVideoElement !== "undefined" &&
+    typeof (HTMLVideoElement.prototype as unknown as OutputSinkElement).setSinkId === "function";
+  const outputPickerSupported =
+    canSwitchOutput && typeof getMediaDevices()?.selectAudioOutput === "function";
+  const bleSupported = Boolean(getBluetooth());
+
+  const enumerateAudioOutputs = useCallback(async (): Promise<MediaDeviceInfo[]> => {
     const mediaDevices = getMediaDevices();
-    if (!mediaDevices?.enumerateDevices) {
-      setOutputHint("当前环境不支持枚举输出设备，可使用系统音频输出选择。");
-      return;
+    if (!mediaDevices?.enumerateDevices) return [];
+    const devices = await mediaDevices.enumerateDevices();
+    const seen = new Set<string>();
+    const outs: MediaDeviceInfo[] = [];
+    for (const device of devices) {
+      if (device.kind !== "audiooutput" || !device.deviceId) continue;
+      // “系统默认输出”行只代表 default；communications 是独立输出条目，需保留
+      if (device.deviceId === "default") continue;
+      if (seen.has(device.deviceId)) continue;
+      seen.add(device.deviceId);
+      outs.push(device);
     }
-    try {
-      const devices = await mediaDevices.enumerateDevices();
-      const seen = new Set<string>();
-      const outs: MediaDeviceInfo[] = [];
-      for (const device of devices) {
-        if (device.kind !== "audiooutput" || !device.deviceId) continue;
-        // “系统默认输出”行已代表 default / communications，避免重复
-        if (device.deviceId === "default" || device.deviceId === "communications") continue;
-        if (seen.has(device.deviceId)) continue;
-        seen.add(device.deviceId);
-        outs.push(device);
-      }
-      setAudioOutputs(outs);
-      setOutputHint("");
-    } catch {
-      setOutputHint("浏览器未授权设备信息，可在系统声音设置中切换输出。");
-    }
+    return outs;
   }, [getMediaDevices]);
 
-  // 已选输出设备消失（如蓝牙耳机断电/离开）：暂停并回退系统默认，避免突然外放
-  useEffect(() => {
-    const ids = new Set(audioOutputs.map((d) => d.deviceId));
-    const known = knownOutputIdsRef.current;
-    const lostId = outputId;
-    if (lostId && !ids.has(lostId) && (!known || known.has(lostId))) {
-      const el = audioRef.current as OutputSinkElement | null;
-      el?.pause();
-      if (el?.setSinkId) {
-        el.setSinkId("").catch(() => undefined);
+  // 打开面板、手动刷新、devicechange 及页面重新可见时重新枚举。
+  // 空列表也是有效结果，否则最后一台设备拔掉后无法感知。
+  // 自动刷新只更新枚举状态，只有主动刷新才清除上一次操作留下的错误。
+  const refreshOutputs = useCallback(
+    async (clearOpHint = false) => {
+      const mediaDevices = getMediaDevices();
+      if (!mediaDevices?.enumerateDevices) {
+        // 页内切换也不可用时只保留一条能力提示，避免重复文案。
+        setOutputEnvHint(
+          canSwitchOutput ? "当前浏览器不支持枚举输出设备。请在系统声音设置中切换。" : "",
+        );
+        setOutputsReady(true);
+        return;
       }
-      setOutputId("");
-      showToast("蓝牙输出已断开", "已暂停播放并切回系统默认输出，避免突然外放。");
+      const seq = ++outputSeqRef.current;
+      try {
+        const outs = await enumerateAudioOutputs();
+        if (seq !== outputSeqRef.current) return; // 并发枚举只采用最后一次
+        setAudioOutputs(outs);
+        setOutputEnvHint("");
+        setOutputsReady(true);
+        if (clearOpHint) setOutputHint("");
+      } catch {
+        if (seq !== outputSeqRef.current) return;
+        setOutputEnvHint("浏览器未授权设备信息。请在系统声音设置中切换输出。");
+        setOutputsReady(true);
+      }
+    },
+    [canSwitchOutput, enumerateAudioOutputs, getMediaDevices],
+  );
+
+  // 选择器关闭后设备列表可能延迟更新，稍后补一次刷新
+  const refreshOutputsDeferred = useCallback(() => {
+    void refreshOutputs();
+    window.setTimeout(() => {
+      if (mountedRef.current) void refreshOutputs();
+    }, 600);
+  }, [refreshOutputs]);
+
+  // 已选输出消失：复核一次后暂停并提示手动重选，不自动切回外放
+  useEffect(() => {
+    if (!outputId) return;
+    const present = audioOutputs.some((device) => device.deviceId === outputId);
+    if (outputLost) {
+      // 设备重新出现时恢复勾选；播放仍保持暂停，由用户决定是否继续
+      if (present) setOutputLost(false);
+      return;
     }
-    knownOutputIdsRef.current = ids;
-  }, [audioOutputs, outputId, showToast]);
+    if (present) return;
+    // 选择器新增的设备可能尚未出现在枚举结果中，只有这种情况才留宽限期；
+    // 列表里已有设备消失时快速复核。
+    const graceUntil = outputSelectedAtRef.current;
+    const delay = graceUntil > Date.now() ? Math.max(400, graceUntil - Date.now()) : 400;
+    let cancelled = false;
+    const timer = window.setTimeout(() => {
+      void (async () => {
+        try {
+          const fresh = await enumerateAudioOutputs();
+          if (!mountedRef.current || cancelled) return;
+          if (fresh.some((device) => device.deviceId === outputId)) {
+            setAudioOutputs(fresh);
+            return;
+          }
+          audioRef.current?.pause();
+          setOutputLost(true);
+          showToast("音频输出已断开", "已暂停播放，请手动选择输出设备。");
+          setAudioOutputs(fresh);
+        } catch {
+          /* 复核失败时保留原状态，避免误报掉线 */
+        }
+      })();
+    }, delay);
+    return () => {
+      cancelled = true;
+      window.clearTimeout(timer);
+    };
+  }, [audioOutputs, outputId, outputLost, enumerateAudioOutputs, showToast]);
 
   useEffect(() => {
-    setOutputPickerSupported(typeof getMediaDevices()?.selectAudioOutput === "function");
-    setBleSupported(Boolean(getBluetooth()));
-  }, [getBluetooth, getMediaDevices]);
-
-  useEffect(() => {
-    const handleDeviceChange = () => {
-      void loadOutputs();
-    };
-    const handleVisibility = () => {
-      if (document.visibilityState === "visible") void loadOutputs();
-    };
     const mediaDevices = getMediaDevices();
+    const handleDeviceChange = () => void refreshOutputs();
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") void refreshOutputs();
+    };
     mediaDevices?.addEventListener?.("devicechange", handleDeviceChange);
     document.addEventListener("visibilitychange", handleVisibility);
     window.addEventListener("focus", handleDeviceChange);
@@ -1444,19 +1503,25 @@ export default function Prototype() {
       document.removeEventListener("visibilitychange", handleVisibility);
       window.removeEventListener("focus", handleDeviceChange);
     };
-  }, [getMediaDevices, loadOutputs]);
+  }, [getMediaDevices, refreshOutputs]);
 
-  const applyOutputSink = useCallback(async (id: string) => {
-    const el = audioRef.current as OutputSinkElement | null;
-    if (!el || typeof el.setSinkId !== "function") {
-      setOutputHint("此浏览器不支持网页内切换输出设备，请使用系统声音设置。");
-      return false;
-    }
-    await el.setSinkId(id);
-    // 仅在切换成功后更新勾选
-    setOutputId(id);
-    return true;
-  }, []);
+  const applyOutputSink = useCallback(
+    async (id: string) => {
+      const el = audioRef.current as OutputSinkElement | null;
+      if (!canSwitchOutput || !el || typeof el.setSinkId !== "function") {
+        setOutputHint("此浏览器不支持网页内切换输出设备，请在系统声音设置中切换。");
+        return false;
+      }
+      await el.setSinkId(id);
+      // 仅在 setSinkId 成功后更新勾选；失败时保留原勾选
+      outputSelectedAtRef.current = 0;
+      setOutputId(id);
+      setOutputLost(false);
+      setOutputHint("");
+      return true;
+    },
+    [canSwitchOutput],
+  );
 
   const chooseOutput = useCallback(
     async (id: string) => {
@@ -1467,7 +1532,7 @@ export default function Prototype() {
         const ok = await applyOutputSink(id);
         if (ok) showToast(id === "" ? "已使用系统默认输出" : "已切换音频输出");
       } catch {
-        setOutputHint("切换失败，设备可能已断开，请重新选择输出。");
+        setOutputHint("切换失败，设备可能已断开。请重试或选择其他输出。");
         showToast("无法切换输出设备", "请确认设备仍在连接，或使用系统声音设置。");
       } finally {
         outputBusyRef.current = false;
@@ -1477,31 +1542,35 @@ export default function Prototype() {
     [applyOutputSink, showToast],
   );
 
-  // 支持时在用户点击中直接调用 selectAudioOutput()
+  // 设备选择器必须由用户手势直接触发
   const pickOutputDevice = useCallback(async () => {
-    if (outputBusyRef.current) return;
+    if (outputBusyRef.current || !outputPickerSupported) return;
     const mediaDevices = getMediaDevices();
-    if (typeof mediaDevices?.selectAudioOutput !== "function") {
-      setOutputHint("当前浏览器不支持设备选择器，可在下方列表选择，或使用系统声音设置。");
-      return;
-    }
     outputBusyRef.current = true;
     setOutputBusy(true);
     try {
-      const device = await mediaDevices.selectAudioOutput();
+      const device = await mediaDevices?.selectAudioOutput?.();
       if (!device?.deviceId) throw new Error("empty-output-device");
-      const pickedId = device.deviceId === "default" || device.deviceId === "communications" ? "" : device.deviceId;
+      // 只把 default 映射到系统默认行，communications 等虚拟条目按实际 id 使用。
+      const pickedId = device.deviceId === "default" ? "" : device.deviceId;
+      const known = pickedId === "" || audioOutputs.some((d) => d.deviceId === pickedId);
       const ok = await applyOutputSink(pickedId);
       if (ok) {
         showToast("已切换音频输出", device.label ? device.label.slice(0, 40) : undefined);
-        void loadOutputs();
+        if (known) {
+          void refreshOutputs();
+        } else {
+          // 新设备可能延迟出现在枚举结果中，稍后再确认一次。
+          outputSelectedAtRef.current = Date.now() + 2500;
+          refreshOutputsDeferred();
+        }
       }
     } catch (err) {
       const name = err instanceof DOMException ? err.name : "";
-      if (name === "AbortError") {
-        setOutputHint("");
-      } else if (name === "NotAllowedError") {
+      if (name === "NotAllowedError") {
         setOutputHint("未授权选择输出设备，可改用下方列表或系统声音设置。");
+      } else if (name === "AbortError") {
+        setOutputHint("");
       } else {
         setOutputHint("选择输出设备失败，请确认设备已配对并连接后重试。");
       }
@@ -1509,9 +1578,14 @@ export default function Prototype() {
       outputBusyRef.current = false;
       setOutputBusy(false);
     }
-  }, [applyOutputSink, getMediaDevices, loadOutputs, showToast]);
+  }, [applyOutputSink, audioOutputs, getMediaDevices, outputPickerSupported, refreshOutputs, refreshOutputsDeferred, showToast]);
 
   /* --------------------------- nearby BLE devices -------------------------- */
+
+  const setBlePhase = useCallback((next: BleStatus) => {
+    bleStatusRef.current = next;
+    if (mountedRef.current) setBleStatus(next);
+  }, []);
 
   const clearBleListener = useCallback(() => {
     const device = bleDeviceRef.current;
@@ -1526,95 +1600,128 @@ export default function Prototype() {
     bleListenerRef.current = null;
   }, []);
 
-  const connectBleDevice = useCallback(async () => {
-    const bluetooth = getBluetooth();
-    if (!bluetooth) {
-      setBleStatus("error");
-      setBleMessage("当前环境不支持 Web Bluetooth。请使用 Chrome/Edge，并通过 HTTPS 或 localhost 打开。");
-      return;
-    }
-    if (bleConnectingRef.current) return;
-    bleConnectingRef.current = true;
-    setBleStatus("connecting");
-    setBleMessage("");
-    try {
-      // 点击手势内直接发起设备选择；acceptAllDevices 仅用于发现，不猜测设备类型
-      const device = await bluetooth.requestDevice({ acceptAllDevices: true });
-      clearBleListener();
-      bleDeviceRef.current = device;
-      setBleDeviceName(device.name?.trim() || "未命名蓝牙设备");
-      const handleDisconnect = () => setBleStatus("disconnected");
-      bleListenerRef.current = handleDisconnect;
-      device.addEventListener?.("gattserverdisconnected", handleDisconnect);
-      const server = await device.gatt?.connect();
-      if (!server) throw new Error("gatt-unavailable");
-      setBleStatus("connected");
-    } catch (err) {
-      const name = err instanceof DOMException ? err.name : "";
-      const previous = bleDeviceRef.current;
-      if (name === "NotFoundError") {
-        setBleStatus(previous?.gatt?.connected ? "connected" : previous ? "disconnected" : "idle");
-        setBleMessage("已取消选择附近设备。");
-      } else if (name === "SecurityError") {
-        setBleStatus("error");
-        setBleMessage("蓝牙需要安全上下文（HTTPS 或 localhost）。");
-      } else {
-        setBleStatus("error");
-        setBleMessage("连接失败，请确认设备已开机、在附近且可连接，然后重试。");
+  // 发现与重试共用入口。requestDevice 必须在点击手势内直接调用。
+  const connectBleDevice = useCallback(
+    async (presetDevice?: BluetoothDeviceLike | null) => {
+      if (bleStatusRef.current === "choosing" || bleStatusRef.current === "connecting") return;
+      const bluetooth = getBluetooth();
+      if (!bleSupported || !bluetooth) {
+        setBlePhase("error");
+        setBleMessage("当前环境不支持 Web Bluetooth。请使用 Chrome/Edge，并通过 HTTPS 或 localhost 打开。");
+        return;
       }
-    } finally {
-      bleConnectingRef.current = false;
-    }
-  }, [clearBleListener, getBluetooth]);
 
-  const retryBleConnection = useCallback(async () => {
-    const device = bleDeviceRef.current;
-    if (!device?.gatt) {
-      await connectBleDevice();
-      return;
-    }
-    if (bleConnectingRef.current) return;
-    bleConnectingRef.current = true;
-    setBleStatus("connecting");
-    setBleMessage("");
-    try {
-      await device.gatt.connect();
-      setBleStatus("connected");
-    } catch {
-      setBleStatus("error");
-      setBleMessage("重连失败，请靠近设备后再试。");
-    } finally {
-      bleConnectingRef.current = false;
-    }
+      const isRetry = Boolean(presetDevice);
+      const run = ++bleRunRef.current;
+      const isStale = () => !mountedRef.current || run !== bleRunRef.current;
+      setBlePhase(isRetry ? "connecting" : "choosing");
+      setBleMessage("");
+
+      let device = presetDevice ?? null;
+      let stage: "select" | "connect" = device ? "connect" : "select";
+      try {
+        if (!device) {
+          device = await bluetooth.requestDevice({ acceptAllDevices: true });
+          stage = "connect";
+          if (isStale()) {
+            try {
+              device.gatt?.disconnect();
+            } catch {
+              /* 迟到的选择无需保留 */
+            }
+            return;
+          }
+          clearBleListener();
+          try {
+            bleDeviceRef.current?.gatt?.disconnect();
+          } catch {
+            /* 旧连接清理失败不阻塞新选择 */
+          }
+          bleDeviceRef.current = device;
+          setBleDeviceName(device.name?.trim() || "未命名蓝牙设备");
+          setBlePhase("connecting");
+        }
+
+        if (!device.gatt) throw new Error("gatt-unavailable");
+
+        clearBleListener();
+        const handleDisconnect = () => {
+          if (!mountedRef.current || bleDeviceRef.current !== device) return;
+          bleRunRef.current += 1;
+          setBlePhase("disconnected");
+          setBleMessage("蓝牙设备已断开，可重试连接。");
+        };
+        bleListenerRef.current = handleDisconnect;
+        device.addEventListener?.("gattserverdisconnected", handleDisconnect);
+
+        await device.gatt.connect();
+        if (isStale()) {
+          try {
+            device.gatt?.disconnect();
+          } catch {
+            /* 迟到的连接需要释放 */
+          }
+          return;
+        }
+        setBlePhase("connected");
+        setBleMessage("");
+      } catch (err) {
+        if (isStale()) return;
+        const name = err instanceof DOMException ? err.name : "";
+        const previous = bleDeviceRef.current;
+        if (stage === "select" && name === "NotFoundError") {
+          // 只有选择器取消才算取消；连接阶段的 NotFoundError 属于连接失败。
+          setBlePhase(previous?.gatt?.connected ? "connected" : previous ? "disconnected" : "idle");
+          setBleMessage("已取消选择附近设备。");
+        } else if (name === "SecurityError") {
+          setBlePhase("error");
+          setBleMessage("站点蓝牙权限被限制。请在浏览器站点设置中允许蓝牙访问后重试。");
+        } else if (name === "NotAllowedError") {
+          setBlePhase("error");
+          setBleMessage("蓝牙权限被拒绝，请在浏览器站点设置中允许后重试。");
+        } else {
+          setBlePhase("error");
+          setBleMessage(
+            isRetry
+              ? "重连失败，请靠近设备后再试。"
+              : "连接失败，请确认设备已开机、在附近且可连接，然后重试。",
+          );
+        }
+      }
+    },
+    [bleSupported, clearBleListener, getBluetooth, setBlePhase],
+  );
+
+  const retryBleConnection = useCallback(() => {
+    void connectBleDevice(bleDeviceRef.current);
   }, [connectBleDevice]);
 
   const disconnectBleDevice = useCallback(() => {
+    bleRunRef.current += 1;
+    clearBleListener();
     try {
       bleDeviceRef.current?.gatt?.disconnect();
     } catch {
       /* 断开失败时以状态提示为准 */
     }
-    setBleStatus("disconnected");
-  }, []);
+    setBlePhase("disconnected");
+    setBleMessage("");
+  }, [clearBleListener, setBlePhase]);
 
   useEffect(() => {
+    mountedRef.current = true;
     return () => {
-      const device = bleDeviceRef.current;
-      const handler = bleListenerRef.current;
-      if (device && handler) {
-        try {
-          device.removeEventListener?.("gattserverdisconnected", handler);
-        } catch {
-          /* noop */
-        }
-      }
+      mountedRef.current = false;
+      bleRunRef.current += 1;
+      outputSeqRef.current += 1;
+      clearBleListener();
       try {
-        device?.gatt?.disconnect();
+        bleDeviceRef.current?.gatt?.disconnect();
       } catch {
-        /* noop */
+        /* 卸载清理失败可忽略 */
       }
     };
-  }, []);
+  }, [clearBleListener]);
 
   /* ------------------------------ media events ----------------------------- */
 
@@ -1749,12 +1856,15 @@ export default function Prototype() {
 
   const openSheet = (name: SheetName) => {
     keyboard.hide();
-    if (name === "output") void loadOutputs();
+    if (name === "output") void refreshOutputs();
     if (name === "timer") openTimer();
     setSheet(name);
   };
 
   const isVideoMode = mode === "video" && current?.video;
+  // 输出列表按可见行数（系统默认 + 设备）定高，超过 3 行滚动
+  const outputVisibleRows = Math.min(1 + audioOutputs.length, 3);
+  const outputListHeight = outputVisibleRows * 44 + (outputVisibleRows - 1) * 3 + 12;
   const progressRatio = duration > 0 ? Math.min(1, time / duration) : 0;
   const displayedDuration = duration || current?.duration || 0;
   const visibleTracks = useMemo(() => {
@@ -2005,7 +2115,7 @@ export default function Prototype() {
                 <Bluetooth size={10} weight="bold" />
               </span>
             </span>
-            <span className="ty-secondary-label">输出/蓝牙</span>
+            <span className="ty-secondary-label">输出与蓝牙</span>
           </button>
         </div>
 
@@ -2642,7 +2752,7 @@ export default function Prototype() {
         open={sheet === "output"}
         onOpenChange={(o) => setSheet(o ? "output" : null)}
         title="音频输出"
-        description="先在系统设置配对蓝牙耳机或音箱；返回后自动刷新"
+        description="先在系统蓝牙设置中连接耳机或音箱，返回后自动刷新"
         snap={0.82}
       >
         <div className="ty-volume-row">
@@ -2671,81 +2781,92 @@ export default function Prototype() {
           <span className="ty-volume-value">{muted ? "静音" : `${Math.round(volume * 100)}%`}</span>
         </div>
 
-        <div className="ty-output-toolbar">
-          <button
-            type="button"
-            className="ty-soft-block ty-output-pick"
-            onClick={() => void pickOutputDevice()}
-            disabled={outputBusy || !outputPickerSupported}
-            aria-describedby="ty-output-pick-hint"
-          >
-            {outputBusy ? <SpinnerGap size={16} className="ty-spin" /> : <SpeakerHigh size={16} weight="bold" />}
-            {outputBusy ? "切换中…" : outputPickerSupported ? "选择音频设备" : "使用系统选择器"}
-          </button>
+        <div className="ty-output-head">
+          <h4>输出设备</h4>
           <button
             type="button"
             className="ty-icon-refresh"
             aria-label="刷新音频输出设备"
             title="刷新设备列表"
-            onClick={() => void loadOutputs()}
+            onClick={() => void refreshOutputs(true)}
             disabled={outputBusy}
           >
             <ArrowCounterClockwise size={17} weight="bold" />
           </button>
         </div>
-        {!outputPickerSupported ? (
-          <p className="ty-output-inline-hint" id="ty-output-pick-hint">
-            当前浏览器不支持页内设备选择器，可直接点按下方设备切换。
-          </p>
+        {outputPickerSupported ? (
+          <button
+            type="button"
+            className="ty-soft-block ty-output-pick"
+            onClick={() => void pickOutputDevice()}
+            disabled={outputBusy}
+          >
+            {outputBusy ? <SpinnerGap size={16} className="ty-spin" /> : <SpeakerHigh size={16} weight="bold" />}
+            {outputBusy ? "切换中…" : "选择音频设备"}
+          </button>
         ) : null}
 
-        <div className="ty-list-shell ty-output-list-shell" role="listbox" aria-label="音频输出设备">
+        <div
+          className="ty-list-shell ty-output-list-shell"
+          style={{ height: outputListHeight }}
+          role="group"
+          aria-label="音频输出设备"
+        >
           <MobileScroll className="ty-sheet-scroll">
             <div className="ty-output-rows">
               <button
                 type="button"
-                role="option"
-                aria-selected={outputId === ""}
-                className={`ty-speed-row${outputId === "" ? " is-active" : ""}`}
+                aria-pressed={!outputLost && outputId === ""}
+                className={`ty-speed-row${!outputLost && outputId === "" ? " is-active" : ""}`}
                 onClick={() => void chooseOutput("")}
-                disabled={outputBusy}
+                disabled={!canSwitchOutput || outputBusy}
               >
                 <SpeakerHigh size={19} />
                 <span>系统默认输出</span>
-                {outputId === "" ? <Check size={18} weight="bold" /> : null}
+                {!outputLost && outputId === "" ? <Check size={18} weight="bold" /> : null}
               </button>
-              {audioOutputs.map((d, i) => (
-                <button
-                  key={d.deviceId || `out-${i}`}
-                  type="button"
-                  role="option"
-                  aria-selected={outputId === d.deviceId}
-                  className={`ty-speed-row${outputId === d.deviceId ? " is-active" : ""}`}
-                  onClick={() => void chooseOutput(d.deviceId)}
-                  disabled={outputBusy}
-                  title={d.label || `输出设备 ${i + 1}`}
-                >
-                  <HardDrive size={18} />
-                  <span>{d.label || `输出设备 ${i + 1}`}</span>
-                  {outputId === d.deviceId ? <Check size={18} weight="bold" /> : null}
-                </button>
-              ))}
-              {audioOutputs.length === 0 ? (
-                <p className="ty-output-empty">未枚举到已授权输出设备；请确认蓝牙耳机已在系统中连接。</p>
-              ) : null}
+              {audioOutputs.map((d, i) => {
+                const active = !outputLost && outputId === d.deviceId;
+                return (
+                  <button
+                    key={d.deviceId || `out-${i}`}
+                    type="button"
+                    aria-pressed={active}
+                    className={`ty-speed-row${active ? " is-active" : ""}`}
+                    onClick={() => void chooseOutput(d.deviceId)}
+                    disabled={!canSwitchOutput || outputBusy}
+                    title={d.label || `输出设备 ${i + 1}`}
+                  >
+                    <HardDrive size={18} />
+                    <span>{d.label || `输出设备 ${i + 1}`}</span>
+                    {active ? <Check size={18} weight="bold" /> : null}
+                  </button>
+                );
+              })}
             </div>
           </MobileScroll>
         </div>
-        {outputHint ? (
+        {!canSwitchOutput ? (
+          <p className="ty-output-note">当前浏览器不支持页内切换输出。请在系统声音设置中选择蓝牙耳机或音箱。</p>
+        ) : audioOutputs.length === 0 && outputsReady && !outputHint && !outputEnvHint ? (
+          <p className="ty-output-empty">暂未发现已连接的耳机或音箱。</p>
+        ) : null}
+        {outputLost ? (
+          <p className="ty-sheet-note" role="status">
+            <Info size={13} /> 所选输出设备已断开，已暂停播放。请手动选择音频输出。
+          </p>
+        ) : outputHint ? (
           <p className="ty-sheet-note" role="status"><Info size={13} /> {outputHint}</p>
+        ) : outputEnvHint ? (
+          <p className="ty-sheet-note" role="status"><Info size={13} /> {outputEnvHint}</p>
         ) : null}
 
         <section className="ty-ble-card" aria-labelledby="ty-ble-title">
           <div className="ty-ble-head">
             <span className="ty-ble-icon"><Bluetooth size={19} weight="bold" /></span>
             <div className="ty-ble-heading">
-              <h4 id="ty-ble-title">附近蓝牙设备（BLE）</h4>
-              <p>仅连接低功耗设备，不能切换音乐输出。</p>
+              <h4 id="ty-ble-title">附近蓝牙设备</h4>
+              <p>仅连接低功耗设备，不切换音乐输出。</p>
             </div>
           </div>
 
@@ -2756,10 +2877,16 @@ export default function Prototype() {
               <span className="ty-ble-tag">已连接</span>
             </div>
           ) : null}
-          {bleStatus === "connecting" ? (
+          {bleStatus === "choosing" || bleStatus === "connecting" ? (
             <div className="ty-ble-state" role="status">
               <SpinnerGap size={15} className="ty-spin" />
-              <span>{bleDeviceName ? `正在连接 ${bleDeviceName}…` : "正在选择并连接设备…"}</span>
+              {bleStatus === "choosing" ? (
+                <span>正在选择附近设备…</span>
+              ) : (
+                <span className="ty-ble-name" title={bleDeviceName || undefined}>
+                  {bleDeviceName ? `正在连接 ${bleDeviceName}…` : "正在连接…"}
+                </span>
+              )}
             </div>
           ) : null}
           {bleStatus === "disconnected" && bleDeviceName ? (
@@ -2774,41 +2901,38 @@ export default function Prototype() {
           ) : null}
 
           <div className="ty-ble-actions">
-            <button
-              type="button"
-              className="ty-soft-block ty-ble-connect"
-              onClick={() => void connectBleDevice()}
-              disabled={bleStatus === "connecting"}
-            >
-              {bleStatus === "connecting" ? <SpinnerGap size={16} className="ty-spin" /> : <Bluetooth size={16} weight="bold" />}
-              {bleDeviceName && bleStatus !== "connected" ? "选择其他设备" : "发现并连接设备"}
-            </button>
-            {bleStatus === "disconnected" || bleStatus === "error" ? (
-              <button
-                type="button"
-                className="ty-ble-retry"
-                onClick={() => void retryBleConnection()}
-                disabled={!bleDeviceRef.current}
-              >
-                <ArrowCounterClockwise size={14} weight="bold" /> 重试
-              </button>
-            ) : null}
             {bleStatus === "connected" ? (
-              <button type="button" className="ty-ble-retry" onClick={disconnectBleDevice}>
-                <SignOut size={14} weight="bold" /> 断开
+              <button type="button" className="ty-soft-block ty-ble-retry" onClick={disconnectBleDevice}>
+                <SignOut size={15} weight="bold" /> 断开
               </button>
+            ) : bleSupported ? (
+              <>
+                <button
+                  type="button"
+                  className="ty-soft-block ty-ble-connect"
+                  onClick={() => void connectBleDevice()}
+                  disabled={bleStatus === "choosing" || bleStatus === "connecting"}
+                >
+                  {bleStatus === "choosing" || bleStatus === "connecting" ? (
+                    <SpinnerGap size={16} className="ty-spin" />
+                  ) : (
+                    <Bluetooth size={16} weight="bold" />
+                  )}
+                  {bleStatus === "choosing" ? "正在选择…" : bleStatus === "connecting" ? "正在连接…" : "发现并连接设备"}
+                </button>
+                {(bleStatus === "disconnected" || bleStatus === "error") && bleDeviceRef.current ? (
+                  <button type="button" className="ty-ble-retry" onClick={retryBleConnection}>
+                    <ArrowCounterClockwise size={14} weight="bold" /> 重试
+                  </button>
+                ) : null}
+              </>
             ) : null}
           </div>
           {!bleSupported ? (
             <p className="ty-ble-help">
-              请在系统设置 → 蓝牙中配对设备；iOS 可在「设置 → 蓝牙」、Android 可在「设置 → 已连接的设备」查看。
-              网页 BLE 需 Chrome/Edge 与 HTTPS 或 localhost。
+              当前浏览器不支持附近设备发现。请在系统蓝牙设置中配对设备。
             </p>
-          ) : (
-            <p className="ty-ble-help">
-              提示：音乐请优先在系统设置中配对并连接蓝牙耳机或音箱，返回本面板会自动刷新输出列表。
-            </p>
-          )}
+          ) : null}
         </section>
       </BottomSheet>
 
