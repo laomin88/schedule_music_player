@@ -4,26 +4,55 @@
 
 ## 环境要求
 
-- Node.js 22+，安装依赖：`npm ci`
-- Android：Android Studio、JDK 21、Android SDK 36（minSdk 24）
+- Node.js 推荐 24+（已验证 26）
+- Android：Android Studio、JDK 21+、Android SDK 36（minSdk 24）
 - iOS：iOS 15+、完整 Xcode 26+（含 SPM 支持）
 
 ## 构建与同步
 
-```bash
-npm ci
-npm run sync:native   # 先 build:native 打包到 dist-native，再执行 cap sync
-```
-
-前端代码或原生插件更新后，需重新运行 `npm run sync:native`。
+首次在 `player/` 下运行 `npm ci`。仅调试 Android 时，按下节操作即可。若要同时更新 Android 和 iOS，运行 `npm run sync:native`，它会先打包到 `dist-native/` 再同步到双端。
 
 ## Android
 
+默认用 `apksim` 调试。需要在 Android Studio 中打开工程时，运行 `npm run open:android`。
+
+### 准备环境
+
+运行 `apksim --help` 检查命令是否可用。若 Android CLI 已包含 apksim，但没有独立的 `apksim` 命令，可在每个调试终端定义以下临时函数。
+
 ```bash
-npm run open:android          # 用 Android Studio 打开 android/
-cd android && ./gradlew assembleDebug
-# APK 路径：android/app/build/outputs/apk/debug/app-debug.apk
+apksim() { ANDROID_CLI_APKSIM=1 android --no-metrics apksim -- "$@"; }
 ```
+
+- Gradle 需要 JDK 21 或更高版本。macOS 已安装 JDK 23 时，可用 `export JAVA_HOME="$(/usr/libexec/java_home -v 23)"` 切换当前终端的 JDK。
+- 使用 Node.js 22.17.0 和 TypeScript 7 时，将下方的同步命令换成 `NODE_OPTIONS=--experimental-strip-types npx cap sync android`，让 Capacitor 能读取 `capacitor.config.ts`。
+
+### 构建并启动
+
+```bash
+npm run build:native
+npx cap sync android
+(cd android && ./gradlew assembleDebug)
+apksim android/app/build/outputs/apk/debug/app-debug.apk --instance tingyu-debug --debug --renderer software
+```
+
+在 Android Studio 中用 Remote JVM Debug 连接 `127.0.0.1:8700`。若端口已被占用，在启动命令末尾加 `--jdwp-port 8701`，并将调试器端口改为 `8701`。
+
+### 验证与排查
+
+本机使用自动渲染时，切歌曾触发 `SIGPIPE` 并导致模拟器退出。上面的启动命令使用软件渲染，已验证连续切歌和暂停。声音输出仍需在真机上验证。
+
+看到听屿主界面后，打开播放队列并切歌。可在另一个终端执行以下命令。
+
+| 操作 | 命令 |
+| --- | --- |
+| 查看最近 100 条日志 | `apksim logcat tingyu-debug -t 100` |
+| 保存截图 | `apksim screenshot tingyu-debug /tmp/tingyu-debug.png` |
+| 退出实例 | `apksim ctl tingyu-debug quit` |
+
+修改代码后，先退出实例，再重新构建并启动。
+
+若 WebView 白屏，检查日志中的 `Failed to load module script`。部分模拟器无法读取系统 MIME 表。调试包的 `DebugApplication` 检测到该异常时会启用备用映射，并记录 `TingyuDebug` 日志。发布包不含此处理。
 
 ## iOS
 

@@ -193,9 +193,7 @@ export function BottomSheet({
               </Dialog.Description>
             ) : null}
           </div>
-          <div className="sheet-content">
-            <div className="ty-sheet-scroll">{children}</div>
-          </div>
+          <div className="sheet-content">{children}</div>
         </Dialog.Content>
       </Dialog.Portal>
     </Dialog.Root>
