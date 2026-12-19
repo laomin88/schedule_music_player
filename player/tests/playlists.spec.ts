@@ -70,12 +70,11 @@ async function addTracksToPlaylist(page: Page, titles: string[]) {
 }
 
 async function dismissSheets(page: Page) {
-  const sheets = page.getByTestId("bottom-sheet");
   // A sheet opened from another sheet can briefly coexist with the one that is
-  // still animating out, so always close the topmost sheet and repeat.
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    if ((await sheets.count()) === 0) return;
-    const top = sheets.last();
+  // still animating out, so only the topmost open sheet is actionable.
+  const openSheets = page.locator('[data-testid="bottom-sheet"][data-state="open"]');
+  if ((await openSheets.count()) > 0) {
+    const top = openSheets.last();
     const close = top.getByRole("button", { name: /^关闭/ });
     if ((await close.count()) > 0) {
       await close.first().click();
@@ -84,9 +83,8 @@ async function dismissSheets(page: Page) {
       // the fallback for sheets without an explicit close button.
       await page.keyboard.press("Escape");
     }
-    await page.waitForTimeout(120);
   }
-  await expect(sheets).toHaveCount(0);
+  await expect(page.getByTestId("bottom-sheet")).toHaveCount(0, { timeout: 5000 });
 }
 
 async function addHttpTrack(page: Page, url: string) {
