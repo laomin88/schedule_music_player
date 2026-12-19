@@ -2,7 +2,8 @@ import { createHash, randomUUID } from 'node:crypto';
 import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readdir, realpath } from 'node:fs/promises';
 import { basename, extname, join, relative } from 'node:path';
-import { collectDue, draftToSchedule, localDateKey, nextOccurrence, REPEAT_OPTIONS, validateDraft } from '../src/schedule.ts';
+import { isPlayAction, collectDue, draftToSchedule, localDateKey, nextOccurrence, REPEAT_OPTIONS, validateDraft } from '../src/schedule.ts';
+import { mediaType } from './media.mjs';
 import * as bluetooth from './audio.mjs';
 
 export async function scan(roots, demo) {
@@ -20,7 +21,7 @@ export async function scan(roots, demo) {
         if (entry.name.startsWith('.') || entry.name.startsWith('@') || entry.isSymbolicLink()) continue;
         const path = join(dir, entry.name);
         if (entry.isDirectory()) await visit(path, root);
-        else if (entry.isFile() && /\.(mp3|m4a|flac|wav|ogg|opus|aac|mp4|mkv|webm|wma)$/i.test(entry.name)) {
+        else if (entry.isFile() && mediaType(path)) {
           const id = createHash('sha256').update(path).digest('hex');
           files.set(id, { id, title: basename(path, extname(path)), folder: join(basename(root), relative(root, dir)), path });
         }
@@ -38,18 +39,28 @@ export async function scan(roots, demo) {
 
 export function plan(input, files, previous, now) {
   const { hour, minute, repeat, date, weekdays, durationMinutes, ids, action } = input;
-  if (!['play', 'stop'].includes(action) || !REPEAT_OPTIONS.some(o => o.value === repeat) ||
+  if (!['play', 'stop', 'pause', 'play-current', 'next', 'prev'].includes(action) || !REPEAT_OPTIONS.some(o => o.value === repeat) ||
       !Array.isArray(weekdays) || weekdays.length > 7 || weekdays.some(d => !Number.isInteger(d) || d < 0 || d > 6) ||
       (repeat === 'once' && typeof date !== 'string')) throw new Error('请检查时间和重复周期。');
   if (action === 'play' && (!Array.isArray(ids) || !ids.length || ids.length > 500 ||
       ids.some(id => !files.has(id)) || new Set(ids).size !== ids.length)) throw new Error('请选择 1 至 500 首有效曲目。');
   const draft = { hour, minute, repeat, date, weekdays, durationMinutes,
-    action: action === 'play' ? 'play-playlist' : 'pause', playlistId: 'selection' };
+    action: action === 'play' ? 'play-playlist' : action === 'stop' ? 'pause' : action, playlistId: 'selection' };
   const errors = validateDraft(draft, now);
   if (errors.length) throw new Error(errors[0]);
   const base = { id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now, enabled: true };
   const schedule = draftToSchedule(draft, base);
-  return { ...schedule, ids: action === 'play' ? [...ids] : [] };
+  return { ...schedule, ids: action === 'play' ? [...ids] : [],
+    pauseOnly: action === 'pause', playlistName: action === 'play' && typeof input.playlistName === 'string'
+      ? input.playlistName.slice(0, 60) : undefined };
+}
+
+const modes = ['normal', 'shuffle', 'repeat-one', 'repeat-all'];
+const speeds = [0.75, 1, 1.25, 1.5, 1.75, 2];
+function nextIndex({ ids, mode, index }, action) {
+  if (action === 'prev') return (index + ids.length - 1) % ids.length;
+  const offset = mode === 'shuffle' && ids.length > 1 ? 1 + Math.floor(Math.random() * (ids.length - 1)) : 1;
+  return (index + offset) % ids.length;
 }
 
 export class Engine {
@@ -78,7 +89,8 @@ export class Engine {
   status(now = Date.now()) {
     const { speaker, volume, schedules, events } = this.data;
     return { now, date: localDateKey(now), zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      speaker, volume, playback: this.playback, events,
+      speaker, volume, events, sleep: this.sleep ?? null,
+      playback: { ...this.playback, position: this.position(now) },
       schedules: schedules.map(item => ({
         ...item, next: nextOccurrence(item, now), missing: item.ids.some(id => !this.files.has(id)),
       })) };
@@ -105,43 +117,104 @@ export class Engine {
     this.save({ schedules: old ? schedules.map(s => s === old ? updated : s) : [...schedules, updated] });
   }
 
+  position(now = Date.now()) {
+    const p = this.playback;
+    return (p.offset || 0) + (p.state === 'playing' ? Math.max(0, now - p.began) * p.speed / 1000 : 0);
+  }
+
   stop() {
     this.current?.abort();
     this.current = undefined;
     this.playback = { state: 'idle' };
   }
 
-  start(ids, minutes = null, sample = false) {
+  pause() {
+    if (!['connecting', 'playing'].includes(this.playback.state)) return;
+    const offset = this.position();
+    this.current?.abort();
+    this.playback = { ...this.playback, state: 'paused', offset };
+  }
+
+  control(action, value) {
+    const p = this.playback;
+    if (action === 'sleep') {
+      if (value !== null && (!Number.isInteger(value) || value < 1 || value > 1440)) throw new Error('关闭时间无效。');
+      this.sleep = value ? Date.now() + value * 60000 : null;
+      return;
+    }
+    if (!p.ids?.length || p.sample) throw new Error('NAS 还没有播放队列。');
+    if (action === 'pause') {
+      if (value && value !== p.ids[p.index]) throw new Error('后台曲目已切换，请重试。');
+      return this.pause();
+    }
+    if (action === 'mode') {
+      if (!modes.includes(value)) throw new Error('播放模式无效。');
+      p.mode = value;
+      return;
+    }
+    let { index, speed } = p;
+    let position = this.position();
+    if (action === 'prev' || action === 'next' || action === 'pick') {
+      index = action === 'pick' ? p.ids.indexOf(value) : nextIndex(p, action);
+      if (index < 0) throw new Error('曲目不在当前队列。');
+      position = 0;
+    } else if (action === 'seek') {
+      if (!Number.isFinite(value) || value < 0 || value > 604800) throw new Error('播放进度无效。');
+      if (p.state === 'paused') { p.offset = value; return; }
+      position = value;
+    } else if (action === 'speed') {
+      if (!speeds.includes(value)) throw new Error('倍速无效。');
+      if (p.state === 'paused') { p.speed = value; return; }
+      speed = value;
+    } else if (action !== 'resume') throw new Error('操作无效。');
+    if (p.deadline && p.deadline <= Date.now()) {
+      this.stop();
+      throw new Error('本次播放时长已到，请重新选择曲目。');
+    }
+    void this.start(p.ids, null, false, { index, speed, position, mode: p.mode, deadline: p.deadline });
+  }
+
+  start(ids, minutes = null, sample = false, options = {}) {
     const { speaker, volume } = this.data;
+    const { index = 0, position = 0, speed = 1, mode = minutes ? 'repeat-all' : 'normal' } = options;
     if (!speaker) throw new Error('请先在蓝牙输出中选择音箱。');
+    if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || new Set(ids).size !== ids.length ||
+        !Number.isInteger(index) || !ids[index] || !speeds.includes(speed) || !modes.includes(mode) ||
+        !Number.isFinite(position) || position < 0 || position > 604800) throw new Error('请检查队列、进度和倍速。');
     const tracks = ids.map(id => this.files.get(id));
-    if (!tracks.length || tracks.some(t => !t)) throw new Error('曲目已失效，请刷新曲库后重新选择。');
+    if (tracks.some(t => !t)) throw new Error('曲目已失效，请刷新曲库后重新选择。');
     this.stop();
     const controller = this.current = new AbortController();
     const { signal } = controller;
-    this.playback = { state: 'connecting', title: tracks[0].title, speaker: speaker.name };
+    const p = this.playback = { ids: [...ids], index, offset: position, speed, mode, sample,
+      deadline: options.deadline || (minutes ? Date.now() + minutes * 60000 : null),
+      state: 'connecting', title: tracks[index].title, speaker: speaker.name };
     const perform = async () => {
       let timer;
       try {
         await this.audio.connect(speaker.address, signal);
         signal.throwIfAborted();
-        const deadline = minutes ? Date.now() + minutes * 60000 : null;
-        if (minutes) timer = setTimeout(() => {
-          if (this.current === controller) {
-            this.stop();
-            this.log('播放时长已到，已停止');
-          }
-        }, minutes * 60000);
-        this.log((sample ? '试听 · ' : '开始播放 · ') + tracks[0].title);
-        do {
-          const since = Date.now();
-          for (const track of tracks) {
-            signal.throwIfAborted();
-            this.playback = { ...this.playback, state: 'playing', title: track.title, deadline };
-            await this.audio.play(track, speaker.address, sample ? Math.min(15, volume) : volume, signal, sample ? 5 : null);
-          }
-          if (minutes && Date.now() - since < 250) throw new Error('音频过短，已停止循环。');
-        } while (minutes && Date.now() < deadline && !signal.aborted);
+        if (p.deadline) {
+          if (p.deadline <= Date.now()) return this.stop();
+          timer = setTimeout(() => {
+            if (this.current === controller) {
+              this.stop();
+              this.log('播放时长已到，已停止');
+            }
+          }, p.deadline - Date.now());
+        }
+        this.log((sample ? '试听 · ' : '开始播放 · ') + p.title);
+        while (!signal.aborted) {
+          const track = tracks[p.index];
+          Object.assign(p, { state: 'playing', title: track.title, began: Date.now() });
+          await this.audio.play(track, speaker.address, sample ? Math.min(15, volume) : volume,
+            signal, sample ? 5 : null, p.offset, p.speed);
+          if (signal.aborted) return;
+          if (sample || (p.mode === 'normal' && p.index === tracks.length - 1)) break;
+          if (p.mode !== 'normal' && !p.offset && Date.now() - p.began < 250) throw new Error('音频过短，已停止循环。');
+          p.index = p.mode === 'repeat-one' ? p.index : nextIndex(p, 'next');
+          p.offset = 0;
+        }
         if (!signal.aborted) {
           this.stop();
           this.log(sample ? '试听结束' : '播放完毕');
@@ -157,6 +230,16 @@ export class Engine {
   }
 
   tick(now = Date.now()) {
+    if (this.playback.state === 'paused' && this.playback.deadline && now >= this.playback.deadline) {
+      this.stop();
+      this.log('播放时长已到，已结束暂停的队列');
+    }
+    const closed = this.sleep && now >= this.sleep;
+    if (closed) {
+      this.sleep = null;
+      this.stop();
+      this.log('睡眠定时结束');
+    }
     const { schedules, fired } = this.data;
     const { due, missed } = collectDue(schedules, fired, now);
     if (!due.length && !missed.length) return;
@@ -167,14 +250,25 @@ export class Engine {
       schedules: schedules.map(s => s.repeat === 'once' && consumed.has(s.id) ? { ...s, enabled: false } : s),
     });
     if (missed.length) this.log('错过超过 60 秒，已跳过 ' + missed.length + ' 个计划');
-    const last = due.sort((a,b) => a.at - b.at).at(-1);
-    if (!last) return;
+    const last = due.sort((a,b) => a.at - b.at ||
+      Number(a.schedule.action === 'pause') - Number(b.schedule.action === 'pause') ||
+      a.schedule.updatedAt - b.schedule.updatedAt).at(-1);
+    if (!last || closed) return;
     const s = last.schedule;
-    if (s.action === 'pause') {
-      this.stop();
-      this.log('执行定时停止');
-    } else {
-      try { void this.start(s.ids, s.durationMinutes); } catch (e) { this.log('计划未播放 · ' + e.message); }
-    }
+    try {
+      if (s.action === 'pause') {
+        if (s.pauseOnly) this.pause();
+        else this.stop();
+        this.log(s.pauseOnly ? '执行定时暂停' : '执行定时停止');
+      } else if (s.action === 'next' || s.action === 'prev') {
+        this.control(s.action);
+      } else if (s.action === 'play-current') {
+        const p = this.playback;
+        if (!p.ids || p.sample) throw new Error('没有可继续的 NAS 队列。');
+        void this.start(p.ids, s.durationMinutes, false, {index:p.index, position:this.position(), speed:p.speed, mode:p.mode});
+      } else if (isPlayAction(s.action)) {
+        void this.start(s.ids, s.durationMinutes);
+      }
+    } catch (e) { this.log('计划未执行 · ' + e.message); }
   }
 }

@@ -1,5 +1,6 @@
 import { execFile, spawn } from 'node:child_process';
-import { closeSync, constants, fstatSync, openSync, realpathSync } from 'node:fs';
+import { closeSync } from 'node:fs';
+import { openTrack } from './media.mjs';
 import { readdir } from 'node:fs/promises';
 import { promisify } from 'node:util';
 import { setTimeout as sleep } from 'node:timers/promises';
@@ -72,24 +73,25 @@ export async function connect(address, signal) {
   throw new Error('音箱没有可用的 A2DP 声道，请检查 BlueALSA 的 a2dp-source。');
 }
 
-export function ffmpegArgs(address, volume, seconds) {
+export function ffmpegArgs(address, volume, seconds, position = 0, speed = 1) {
+  if (!Number.isFinite(position) || position < 0 || position > 604800 ||
+      ![0.75, 1, 1.25, 1.5, 1.75, 2].includes(speed)) throw new Error('播放进度或倍速无效。');
   if (!mac.test(address) || !Number.isInteger(volume) || volume < 1 || volume > 100) throw new Error('音箱或音量无效。');
   return ['-nostdin', '-hide_banner', '-loglevel', 'error', '-xerror',
     '-protocol_whitelist', 'file', '-format_whitelist', 'mp3,flac,ogg,wav,aac,mov,matroska,asf',
-    '-i', '/proc/self/fd/3', '-map', '0:a:0', '-vn', '-ac', '2', '-ar', '44100',
-    '-af', 'volume=' + (volume / 100), ...(seconds ? ['-t', String(seconds)] : []),
+    ...(position ? ['-ss', String(position)] : []), '-i', '/proc/self/fd/3', '-map', '0:a:0', '-vn', '-ac', '2', '-ar', '44100',
+    '-af', 'volume=' + (volume / 100) + (speed === 1 ? '' : ',atempo=' + speed), ...(seconds ? ['-t', String(seconds)] : []),
     '-f', 'alsa', 'bluealsa:DEV=' + address + ',PROFILE=a2dp'];
 }
 
-export function play(track, address, volume, signal, seconds) {
+export function play(track, address, volume, signal, seconds, position, speed) {
   signal.throwIfAborted();
-  const args = ffmpegArgs(address, volume, seconds);
+  const args = ffmpegArgs(address, volume, seconds, position, speed);
   let fd;
   let child;
   try {
     // Pass an already verified, seekable file to the decoder. Never reopen a user-supplied path.
-    fd = openSync(track.path, constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK);
-    if (!fstatSync(fd).isFile() || realpathSync.native('/proc/self/fd/' + fd) !== track.path) throw new Error();
+    fd = openTrack(track).fd;
     child = spawn('ffmpeg', args, { stdio: ['ignore', 'ignore', 'pipe', fd], env });
   } catch {
     throw new Error('曲目无法读取，请刷新曲库并检查目录授权。');

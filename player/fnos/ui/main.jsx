@@ -1,12 +1,17 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Alarm, ArrowClockwise, Bluetooth, CaretRight, Clock, ClockCounterClockwise, MusicNotes,
-  PencilSimple, Play, Plus, SpeakerHigh, Stop, Trash, Waveform, X, WarningCircle, MagnifyingGlass,
+  Alarm, ArrowClockwise, Headphones, Playlist, Bluetooth, CaretRight, Clock, ClockCounterClockwise, MusicNotes,
+  PencilSimple, Play, Plus, SpeakerHigh, Trash, Waveform, X, WarningCircle, MagnifyingGlass,
 } from '@phosphor-icons/react';
 import { REPEAT_OPTIONS, WEEKDAY_LABELS, pad2, repeatLabel } from '../../src/schedule';
-import disc from '../../public/assets/player/disc.png?url';
+import Prototype from '../../src/Prototype';
+import '../../src/prototype.css';
+import '../../src/native/native.css';
+import { Switch, Collection, LocalHandoff, RemoteControls, fromNAS, toNAS } from "./Player";
 import './style.css';
+
+const disc = '/app/tingyu/assets/disc.png';
 
 async function api(route, data) {
   const response = await fetch('/app/tingyu/' + route, data === undefined ? {} : {
@@ -66,23 +71,27 @@ function Search({ query, set }) {
 }
 const match = (track, q) => (track.title + ' ' + track.folder).toLowerCase().includes(q.trim().toLowerCase());
 
-function Editor({ item, status, tracks, save, busy }) {
+const actions = {play:'指定曲目或歌单', 'play-current':'播放当前队列', pause:'暂停播放', stop:'停止播放', prev:'上一首', next:'下一首'};
+const planAction = item => item.action === 'pause' ? (item.pauseOnly ? 'pause' : 'stop')
+  : item.action === 'play-playlist' ? 'play' : item.action;
+
+function Editor({ item, status, tracks, playlists, save, busy }) {
   const future = status.now + 600000;
   const date = new Date(future).toLocaleDateString('sv-SE', { timeZone: status.zone });
   const [time, setTime] = useState(item ? pad2(item.hour) + ':' + pad2(item.minute) : clock(future, status.zone));
   const [draft, update] = useState({ action: 'play', date, repeat: 'daily', weekdays: [1,2,3,4,5], ids: [],
-    durationMinutes: '', ...(item && { id: item.id, action: item.action === 'pause' ? 'stop' : 'play',
+    durationMinutes: '', ...(item && { id: item.id, action: planAction(item), playlistName: item.playlistName,
       date: item.date || date, repeat: item.repeat, weekdays: item.weekdays || [1,2,3,4,5],
       ids: item.ids, durationMinutes: item.durationMinutes ?? '' }) });
   const [query, set] = useState('');
   const patch = value => update(prev => ({ ...prev, ...value }));
-  const toggle = (key, id) => patch({ [key]: draft[key].includes(id) ? draft[key].filter(i => i !== id) : [...draft[key], id] });
+  const toggle = (key, id) => patch({ ...(key === 'ids' && {playlistName:undefined}), [key]: draft[key].includes(id) ? draft[key].filter(i => i !== id) : [...draft[key], id] });
   const visible = tracks.filter(t => match(t, query)).slice(0, 200);
   const missing = draft.ids.filter(id => !tracks.some(t => t.id === id));
   return <form onSubmit={e => {
     e.preventDefault();
     const [hour, minute] = time.split(':').map(Number);
-    save({ ...draft, op: 'save', hour, minute, durationMinutes: draft.durationMinutes === '' ? null : Number(draft.durationMinutes) });
+    save({ ...draft, op: 'save', hour, minute, durationMinutes: !['play','play-current'].includes(draft.action) || draft.durationMinutes === '' ? null : Number(draft.durationMinutes) });
   }}>
     <div className="pair">
       <label>NAS 时间<input type="time" required value={time} onChange={e => setTime(e.target.value)}/></label>
@@ -94,16 +103,27 @@ function Editor({ item, status, tracks, save, busy }) {
     {draft.repeat === 'custom' && <div className="week">{[1,2,3,4,5,6,0].map(i => <button type="button" key={i} aria-pressed={draft.weekdays.includes(i)} onClick={() => toggle('weekdays', i)}>{WEEKDAY_LABELS[i].slice(1)}</button>)}</div>}
     <div className="pair">
       <label>操作<select value={draft.action} onChange={e => patch({action:e.target.value})}>
-        <option value="play">播放音乐</option><option value="stop">停止播放</option>
+        {Object.entries(actions).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
       </select></label>
-      {draft.action === 'play' && <label>循环时长（分钟）<input type="number" min="1" max="1440" placeholder="留空只播一遍" value={draft.durationMinutes} onChange={e => patch({durationMinutes:e.target.value})}/></label>}
+      {['play', 'play-current'].includes(draft.action) && <label>播放时长（分钟）<input type="number" min="1" max="1440" placeholder={draft.action === 'play' ? '留空只播一遍' : '留空不限制'} value={draft.durationMinutes} onChange={e => patch({durationMinutes:e.target.value})}/></label>}
     </div>
     {draft.action === 'play' && <>
+      {playlists.length > 0 && <label>从本机歌单选取
+        <select value="" onChange={e => {
+          const list = playlists.find(p => p.id === e.target.value);
+          if (list) patch({ids:list.ids, playlistName:list.name});
+        }}>
+          <option value="">选择歌单</option>
+          {playlists.map(p => <option key={p.id} disabled={!p.valid} value={p.id}>{p.name} · {p.reason || p.ids.length+' 首'}</option>)}
+        </select>
+        <small>保存时复制曲目顺序。仅含内置作品和 NAS 曲目的歌单可用。</small>
+      </label>}
+      {draft.playlistName && <small>已选歌单 · {draft.playlistName}</small>}
       <div className="spread"><b>按勾选顺序播放 · {draft.ids.length} 首</b>
-        <button type="button" onClick={() => patch({ids:draft.ids.length ? [] : visible.map(t => t.id)})}>{draft.ids.length ? '清空' : '全选当前列表'}</button>
+        <button type="button" onClick={() => patch({playlistName:undefined, ids:draft.ids.length ? [] : visible.map(t => t.id)})}>{draft.ids.length ? '清空' : '全选当前列表'}</button>
       </div>
       <Search query={query} set={set}/>
-      {missing.length > 0 && <button type="button" onClick={() => patch({ ids:draft.ids.filter(id => !missing.includes(id)) })}>移除 {missing.length} 首失效曲目</button>}
+      {missing.length > 0 && <button type="button" onClick={() => patch({ playlistName:undefined, ids:draft.ids.filter(id => !missing.includes(id)) })}>移除 {missing.length} 首失效曲目</button>}
       <div className="options">{visible.map(t => <label key={t.id}>
         <input type="checkbox" checked={draft.ids.includes(t.id)} onChange={() => toggle('ids', t.id)}/>
         <span>{t.title}<small>{t.folder}</small></span><b>{draft.ids.includes(t.id) && draft.ids.indexOf(t.id)+1}</b>
@@ -116,10 +136,12 @@ function Editor({ item, status, tracks, save, busy }) {
   </form>;
 }
 
-const tabs = ['播放计划','NAS 曲库','执行记录'];
+const tabs = ['播放计划','NAS 曲库','歌单','记录'];
 function App() {
   const [status, setStatus] = useState(null);
-  const [library, setLibrary] = useState({ tracks: [], warnings: [] });
+  const [library, setLibrary] = useState(null);
+  const [background, setBackground] = useState(false);
+  const [request, transfer] = useState(null);
   const [info, setInfo] = useState(null);
   const [tab, select] = useState(0);
   const [modal, show] = useState(null);
@@ -127,7 +149,7 @@ function App() {
   const [offline, setOffline] = useState('');
   const [query, set] = useState('');
   const [busy, lock] = useState(false);
-  const { tracks, warnings } = library;
+
   const [page, setPage] = useState(1);
   function open(type, item) { show(type ? { type, item } : null); fail(''); }
   function accept(s) { setStatus(prev => !prev || s.now >= prev.now ? s : prev); }
@@ -153,13 +175,59 @@ function App() {
     open(null);
   });
   const act = (route, body = {}) => work(async () => { accept(await api(route, body)); open(null); });
-  if (!status) return <main>{offline || '正在连接听屿…'}</main>;
+  const refresh = async () => setLibrary(await api('refresh', {}));
+  const reload = () => work(refresh);
+  const available = useMemo(() => new Map(library?.tracks.map(t => [t.id,t])), [library]);
+  if (!status || !library) return <div className="fn-loading">{offline || error || '正在连接听屿…'}
+    {(offline || error) && <button onClick={() => location.reload()}>重新连接</button>}</div>;
+  const { tracks, warnings } = library;
+
+  const control = (action,value) => act('control',{action,value});
+  const play = body => status.speaker ? act('play',body) : output();
   const { speaker, volume, schedules, playback, events, zone } = status;
   const current = playback.state === 'playing' || playback.state === 'connecting';
+  const paused = playback.state === 'paused';
   const filtered = tracks.filter(t => match(t, query));
-  const title = id => tracks.find(t => t.id === id)?.title || '曲目已失效';
+  const title = id => available.get(id)?.title || '曲目已失效';
   const next = schedules.filter(s => s.next).sort((a,b) => a.next-b.next)[0];
-  return <main>
+  const render = player => {
+    function toggle(remote) {
+      if (remote === background) return;
+      if (remote) player.pause();
+      open(null);
+      setBackground(remote);
+    }
+    function local(id) {
+      transfer([fromNAS(id)]);
+      toggle(false);
+    }
+    const receive = () => work(async () => {
+      if (!playback.ids?.every(id => available.has(id))) throw new Error('请刷新 NAS 曲库后再试。');
+      const paused = await api('control',{action:'pause', value:playback.ids[playback.index]});
+      accept(paused);
+      const {ids,index,position,speed,mode} = paused.playback;
+      transfer([fromNAS(ids[index]),position,speed,ids.map(fromNAS),mode]);
+      toggle(false);
+    });
+    const header = <Switch background={background} toggle={toggle} playing={player.playing} remote={current}/>;
+    if (!background) return <>
+      {header}
+      <LocalHandoff player={player} request={request} done={transfer}/>
+      <Collection player={player} busy={busy} refresh={reload} error={offline || error}/>
+    </>;
+    const playlists = player.playlists.map(list => {
+      const ids = list.items.map(t => toNAS(t.trackId));
+      const reason = !ids.length ? '空歌单' : ids.length > 500 ? '超过 500 首' :
+        ids.some(id => !available.has(id)) ? '含本机或失效曲目' : '';
+      return {...list, ids, valid: !reason, reason};
+    });
+    const eligible = player.queue.map(t=>toNAS(t.id)).filter(id=>available.has(id));
+    const selected = toNAS(player.current.id);
+    const ids = eligible.length <= 500 ? eligible : [selected];
+    const index = ids.indexOf(selected);
+    return <>
+    {header}
+    <div className="nas-board"><main>
     <header>
       <h1><Waveform weight="bold"/>听屿</h1>
       <small title={zone}><Clock/>NAS 时间　{clock(status.now, zone, true)}</small>
@@ -169,17 +237,24 @@ function App() {
       <aside>
         <img src={disc} alt="" className={playback.state === 'playing' ? 'spinning' : ''}/>
         <div className="now">
-          <small>{current ? (playback.state === 'playing' ? '正在播放' : '正在连接音箱') : '蓝牙播放'}</small>
-          <h2>{current ? playback.title : playback.state === 'error' ? '播放未成功' : next ? '等待播放计划' : '等待播放'}</h2>
-          <small>{current ? playback.speaker : playback.message || (next ? '下次执行　' + clock(next.next, zone, true) : '关掉页面，计划仍会运行')}</small>
+          <small>{paused ? '已暂停' : current ? (playback.state === 'playing' ? '正在播放' : '正在连接音箱') : '蓝牙播放'}</small>
+          <h2>{current || paused ? playback.title : playback.state === 'error' ? '播放未成功' : next ? '等待播放计划' : '等待播放'}</h2>
+          <small>{current || paused ? playback.speaker : playback.message || (next ? '下次执行　' + clock(next.next, zone, true) : '关掉页面，计划仍会运行')}</small>
         </div>
         <button className="output" onClick={output}><Bluetooth weight="bold"/><b>{speaker?.name || '设置蓝牙音箱'}</b>{speaker && volume + '%'}<CaretRight/></button>
-        {current && <button className="primary" onClick={() => act('stop')}><Stop weight="fill"/>停止播放</button>}
+        {!current && <div className="fn-send">
+          {index >= 0 && available.has(selected) ? <>
+            <button className="primary" disabled={busy} onClick={() => play({ids,index,position:player.time,speed:player.rate,mode:player.playMode})}>
+              <Play weight="fill"/>在 NAS 接着播放</button>
+            <small>{player.current.title} · {ids.length} 首{eligible.length > 500 ? ' · 队列过长，仅播放当前曲目' : eligible.length !== player.queue.length ? ' · 已排除本机或失效曲目' : ''}</small>
+          </> : <small>本机文件和链接仅在当前设备播放。可将文件放进 NAS 的 Music 目录，再刷新曲库。</small>}
+        </div>}
+        <RemoteControls status={status} busy={busy} control={control} title={title} stop={() => act('stop')} local={receive} clock={clock}/>
       </aside>
       <section>
         <nav>{tabs.map((t,i) => <button key={t} aria-pressed={tab === i} onClick={() => select(i)}>{t}</button>)}</nav>
         {tab === 0 && <>
-          <div className="spread"><small>{schedules.filter(s => s.enabled).length} 个计划已启用</small>
+          <div className="spread"><small>{schedules.filter(s => s.enabled).length} 个计划已启用 · 关掉页面仍会执行</small>
             <button className="primary" onClick={() => open('新建计划')}><Plus weight="bold"/>新建计划</button>
           </div>
           {!schedules.length && <div className="empty"><Alarm/><h3>还没有播放计划</h3><small>选择曲目和时间，让 NAS 按时播放。</small></div>}
@@ -189,8 +264,8 @@ function App() {
               <button className="switch" role="switch" aria-label="启用计划" aria-checked={s.enabled} disabled={busy} onClick={() => act('plan',{op:'toggle',id:s.id})}/>
             </div>
             <div className="spread">
-              <div className="details">{s.action === 'pause' ? '停止播放' : title(s.ids[0]) + (s.ids.length > 1 ? ' 等 ' + s.ids.length + ' 首' : '')}
-                <small>{s.missing ? '曲目失效，请重新选择' : !s.enabled ? '未启用' : (s.durationMinutes ? '循环 ' + s.durationMinutes + ' 分钟 · ' : '') + '下次 ' + clock(s.next, zone, true)}</small>
+              <div className="details">{planAction(s) !== 'play' ? actions[planAction(s)] : s.playlistName || title(s.ids[0]) + (s.ids.length > 1 ? ' 等 ' + s.ids.length + ' 首' : '')}
+                <small>{s.missing ? '曲目失效，请重新选择' : !s.enabled ? '未启用' : (s.durationMinutes ? '播放 ' + s.durationMinutes + ' 分钟 · ' : '') + '下次 ' + clock(s.next, zone, true)}</small>
               </div>
               <button aria-label="编辑计划" onClick={() => open('编辑计划',s)}><PencilSimple/></button>
               <button aria-label="删除计划" onClick={() => open('删除计划',s)}><Trash/></button>
@@ -198,18 +273,27 @@ function App() {
           </article>)}
         </>}
         {tab === 1 && <>
-          <div className="spread"><small>共 {tracks.length} 首</small><button disabled={busy} onClick={() => work(async () => setLibrary(await api('refresh', {})))}><ArrowClockwise/>刷新曲库</button></div>
+          <div className="spread"><small>共 {tracks.length} 首</small><button disabled={busy} onClick={reload}><ArrowClockwise/>刷新曲库</button></div>
           <small>把音乐放进「应用共享 → tingyu → Music」，或在听屿设置中授权音乐目录后重启应用。</small>
           {warnings.map((w, i) => <p role="alert" key={i}>{w}</p>)}
           <Search query={query} set={q => { set(q); setPage(1); }}/>
           {filtered.slice(0, page * 100).map(t => <article className="spread" key={t.id}><MusicNotes/>
             <div className="details">{t.title}<small>{t.folder}</small></div>
-            <button aria-label={'播放 ' + t.title} onClick={() => speaker ? act('play', {id:t.id}) : output()}><Play weight="fill"/></button>
+            <button aria-label={'本机播放 ' + t.title} title="本机播放" onClick={() => local(t.id)}><Headphones/></button>
+            <button aria-label={'NAS 播放 ' + t.title} title="NAS 播放" onClick={() => play({id:t.id})}><Play weight="fill"/></button>
           </article>)}
           {!filtered.length && <div className="empty">没有匹配的曲目</div>}
           {filtered.length > page * 100 && <button onClick={() => setPage(page + 1)}>显示更多</button>}
         </>}
         {tab === 2 && <>
+          <small>可从本机歌单发起后台播放。仅支持 NAS 曲目与内置作品，不会上传本机文件。</small>
+          {!playlists.length && <div className="empty"><Playlist/><h3>还没有歌单</h3><small>在本机播放的媒体库里创建歌单。</small></div>}
+          {playlists.map(list => <article key={list.id} className="spread"><Playlist/>
+            <div className="details">{list.name}<small>{list.reason || list.ids.length+' 首'}</small></div>
+            <button aria-label={'播放歌单 '+list.name} disabled={busy || !list.valid} onClick={() => play({ids:list.ids})}><Play weight="fill"/></button>
+          </article>)}
+        </>}
+        {tab === 3 && <>
           {!events.length && <div className="empty"><ClockCounterClockwise/><h3>暂无执行记录</h3><small>这里会保留最近 20 条播放和异常记录。</small></div>}
           {events.map((event,i) => <article key={i}><small>{clock(event.time,zone,true)}</small>{event.message}</article>)}
         </>}
@@ -219,8 +303,13 @@ function App() {
       {modal.type === '蓝牙输出' ? <Output status={status} info={info} busy={busy} inspect={inspect} save={saveOutput} sample={(a,v) => saveOutput(a,v,true)}/>
         : modal.type === '删除计划' ? <><p>删除 {pad2(modal.item.hour)}:{pad2(modal.item.minute)} 的计划？音乐文件会保留。</p>
           <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => act('plan',{ op:'delete', id:modal.item.id })}>确认删除</button></footer></>
-        : <Editor item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}
+        : <Editor playlists={playlists} item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}
     </Modal>}
-  </main>;
+    </main></div>
+    </>;
+  };
+  return <div className="fn-shell" data-remote={background}><div id="root">
+    <Prototype fnos={{background,catalog:tracks,refresh,render}}/>
+  </div></div>;
 }
-createRoot(document.getElementById('root')).render(<App/>);
+createRoot(document.getElementById('app')).render(<App/>);

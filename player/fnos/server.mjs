@@ -1,7 +1,9 @@
 import { createServer } from 'node:http';
-import { chmodSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { streamTrack, mediaType } from './media.mjs';
+import { serveShare } from '../server/share.ts';
 import { Engine, scan } from './engine.mjs';
 
 const prefix = '/app/tingyu';
@@ -14,6 +16,10 @@ export async function application({ home, data, roots, audio }) {
   let outputs = { speakers: [], issues: [], controllers: [] };
   async function refresh() {
     const result = await scan(roots, demo);
+    for (const [id, title, file] of [['demo-evening', '晚风现场', 'evening.mp4'], ['demo-garden', '林间来信', 'garden.m4a']]) {
+      const path = join(home, file);
+      if (existsSync(path)) result.files.set(id, {id, title, folder: '听屿内置', path: realpathSync(path)});
+    }
     engine.files = result.files;
     warnings = result.warnings;
   }
@@ -35,18 +41,22 @@ export async function application({ home, data, roots, audio }) {
         break;
       }
       case '/plan': engine.edit(body); break;
-      case '/play': void engine.start([body.id]); break;
+      case '/play':
+        void engine.start(body.ids ?? [body.id], null, false,
+          {index:body.index, mode:body.mode, position:body.position, speed:body.speed});
+        break;
+      case '/control': engine.control(body.action, body.value); break;
       case '/sample': void engine.start(['demo-tide'], null, true); break;
       case '/stop': engine.stop(); engine.log('手动停止'); break;
       default: throw new Error('未知操作。');
     }
     return engine.status();
   }
-  const library = () => ({ tracks: Array.from(engine.files.values(), ({ id, title, folder }) => ({ id, title, folder })), warnings });
+  const library = () => ({ tracks: Array.from(engine.files.values(), ({ id, title, folder, path }) => ({ id, title, folder, video: mediaType(path)?.startsWith('video/') })), warnings });
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob: https: http:; img-src 'self' blob: data:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'");
     function json(code, value) {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(value));
@@ -57,6 +67,11 @@ export async function application({ home, data, roots, audio }) {
     const path = req.url.split('?')[0];
     if (path !== prefix && !path.startsWith(prefix + '/')) return json(404, {});
     const route = path.slice(prefix.length);
+    if ((req.method === 'GET' || req.method === 'HEAD') && route.startsWith('/media/')) {
+      const track = engine.files.get(route.slice('/media/'.length));
+      if (!track) return json(404, {});
+      return streamTrack(req, res, track);
+    }
     if (req.method === 'GET') {
       if (route === '/status') return json(200, engine.status());
       if (route === '/library') return json(200, library());
@@ -70,6 +85,7 @@ export async function application({ home, data, roots, audio }) {
     }
     if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json' ||
         req.headers['x-tingyu'] !== '1' || req.headers['sec-fetch-site'] === 'cross-site') return json(403, {});
+    if (route === '/share') return serveShare(req, res);
     try {
       let raw = '';
       req.setEncoding('utf8');

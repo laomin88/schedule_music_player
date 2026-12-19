@@ -33,6 +33,7 @@ const DEMO_TRACK_TITLES: Record<string, string> = {
 };
 const DEMO_TRACK_IDS = new Set(Object.keys(DEMO_TRACK_TITLES));
 
+const isNasId = (id: string) => /^nas-[a-f0-9]{64}$/.test(id);
 const STORE_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const TRACK_ID_RE = /^[A-Za-z0-9_.:-]{1,120}$/;
 
@@ -213,7 +214,7 @@ export function isPersistablePlaylistTrack(
   track: PlaylistTrackLike,
   native: boolean,
 ): boolean {
-  if (track.demo || track.kind === "demo") return true;
+  if (track.demo || track.kind === "demo" || (track.kind === "nas" && isNasId(track.id))) return true;
   return toPersistedTrack(track, native) !== null;
 }
 
@@ -222,7 +223,7 @@ export function isPersistablePlaylistTrack(
 function sanitizePersistedTrack(raw: unknown, native: boolean): PersistedTrack | null {
   if (!isRecord(raw)) return null;
   const id = readString(raw.id);
-  if (!TRACK_ID_RE.test(id) || isBlockedTrackId(id) || DEMO_TRACK_IDS.has(id)) return null;
+  if (!TRACK_ID_RE.test(id) || isBlockedTrackId(id) || isNasId(id) || DEMO_TRACK_IDS.has(id)) return null;
   const src = readString(raw.src);
   if (!src || !isPersistablePlaylistUrl(src, native)) return null;
   const title = clampTitle(readString(raw.title), MAX_TRACK_TITLE);
@@ -265,7 +266,7 @@ function sanitizeItems(
       continue;
     }
 
-    const trusted = rawId !== "" && knownTitles.has(rawId);
+    const trusted = rawId !== "" && (knownTitles.has(rawId) || isNasId(rawId));
     const trackId = trusted ? rawId : "";
     if (!title && rawId) title = knownTitles.get(rawId) ?? "";
     // A placeholder without a title carries no useful information.
@@ -747,8 +748,8 @@ function sanitizeSaveStore(
         continue;
       }
 
-      if (DEMO_TRACK_IDS.has(rawId)) {
-        items.push({ trackId: rawId, title: title || DEMO_TRACK_TITLES[rawId] });
+      if (DEMO_TRACK_IDS.has(rawId) || isNasId(rawId)) {
+        items.push({ trackId: rawId, title: title || DEMO_TRACK_TITLES[rawId] || "NAS 曲目" });
         continue;
       }
 
