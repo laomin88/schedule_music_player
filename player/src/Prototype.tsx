@@ -153,9 +153,11 @@ interface BaiduNode {
 type BaiduLoadState = "idle" | "loading" | "ok" | "error";
 
 /**
- * Same-origin only. The dev:baidu service serves both this page and /api/baidu
- * on 127.0.0.1:8787; plain `npm run dev` / static hosting has no API, and the
- * fetch fails or receives the SPA HTML fallback — both surface as unavailable.
+ * Same-origin only. The development preview page is browsed at
+ * 127.0.0.1:5181 and the Baidu Node service is fixed at 127.0.0.1:8787;
+ * /api/baidu is same-origin from the page (preview proxy or dev:baidu serves
+ * both). Plain static hosting has no API, so fetch fails or receives the SPA
+ * HTML fallback — both surface as an explicit unavailable state.
  */
 async function baiduRequest<T>(path: string, init?: RequestInit): Promise<T> {
   const res = await fetch(BAIDU_API_PREFIX + path, init);
@@ -190,6 +192,23 @@ function baiduLoginUrl(): string {
  */
 function baiduTrackKey(sessionId: string, fsId: string): string {
   return `baidu:${sessionId}:${fsId}`;
+}
+
+/** Max wait for the popup OAuth flow before polling stops and asks to retry. */
+const BAIDU_LOGIN_TIMEOUT_MS = 180_000;
+
+/** Human-readable Chinese message for every Baidu request failure. */
+function baiduErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    const e = err as Error & { status?: number; unavailable?: boolean };
+    if (e.unavailable) {
+      return "本机网盘服务不可用。请在 player 目录运行 npm run dev:baidu（固定 127.0.0.1:8787）后重试。";
+    }
+    if (e.status === 401) return "网盘授权已过期，请重新连接百度网盘。";
+    if (typeof e.status === "number") return e.message || `网盘请求失败（${e.status}）`;
+    return "网络异常，无法连接网盘服务（127.0.0.1:8787），请检查服务后重试。";
+  }
+  return "网络异常，请稍后重试。";
 }
 
 interface ToastData {
@@ -538,7 +557,6 @@ export default function Prototype() {
   const [linkTitle, setLinkTitle] = useState("");
   const [linkError, setLinkError] = useState("");
   const [libraryQuery, setLibraryQuery] = useState("");
-  const [baiduFolderOpen, setBaiduFolderOpen] = useState(false);
 
   // ---- Baidu netdisk connection & browser state ----
   const [baiduStatus, setBaiduStatus] = useState<BaiduStatus | null>(null);
@@ -548,10 +566,17 @@ export default function Prototype() {
   const [baiduConnecting, setBaiduConnecting] = useState(false);
   const [baiduPathStack, setBaiduPathStack] = useState<string[]>([]);
   const [baiduNodes, setBaiduNodes] = useState<Record<string, BaiduNode>>({});
-  const [baiduNotice, setBaiduNotice] = useState("");
-  const baiduReqSeqRef = useRef(0);
+  // Epoch bumped by every session-breaking cleanup: stale status/list/HEAD
+  // responses captured with the old epoch are discarded.
+  const baiduEpochRef = useRef(0);
+  // Monotonic token for directory navigation ordering inside one epoch.
+  const baiduDirSeqRef = useRef(0);
+  const baiduPollBusyRef = useRef(false);
+  const baiduStatusRef = useRef<BaiduStatus | null>(null);
   const baiduLoginWindowRef = useRef<Window | null>(null);
   const baiduPollTimerRef = useRef<number | null>(null);
+  const baiduLoginTimeoutRef = useRef<number | null>(null);
+  const autoEnteredSessionRef = useRef<string | null>(null);
 
   const [timerMin, setTimerMin] = useState<number | null>(null);
   const [timerEndsAt, setTimerEndsAt] = useState<number | null>(null);
@@ -616,103 +641,209 @@ export default function Prototype() {
 
   /* --------------------------- baidu connection ---------------------------- */
 
-  const applyBaiduStatus = useCallback((status: BaiduStatus) => {
-    setBaiduStatus((prev) => {
-      // A fresh auth success rotates sessionId; old media URLs then 401, so
-      // drop the previous session's baidu tracks (other sources stay intact).
-      if (
-        status.connected &&
-        status.sessionId &&
-        prev?.connected &&
-        prev.sessionId &&
-        prev.sessionId !== status.sessionId
-      ) {
-        setTracks((trackList) => {
-          const staleIds = new Set(
-            trackList.filter((t) => t.kind === "baidu" && t.baiduSessionId !== status.sessionId).map((t) => t.id),
-          );
-          if (staleIds.size === 0) return trackList;
-          const next = trackList.filter((t) => !staleIds.has(t.id));
-          if (staleIds.has(currentIdRef.current)) {
-            const fallback = next[0];
-            if (fallback) {
-              playIntentRef.current = false;
-              setCurrentId(fallback.id);
-            } else {
-              setCurrentId("");
-            }
-          }
-          return next;
-        });
-      }
-      return status;
-    });
-    setBaiduStatusState("ok");
-    setBaiduStatusError("");
-    if (status.connected) {
-      setBaiduAuthMessage("");
-      setBaiduPathStack((prev) => (prev.length === 0 && status.roots.length === 1 ? [status.roots[0]] : prev));
+  /**
+   * Unified session-break cleanup. Directory 401, media HEAD 401, explicit
+   * disconnect, account rotation and a confirmed-not-connected state all go
+   * through here: invalidate in-flight requests, stop login polling, drop the
+   * old directory tree and every baidu track/favorite, and — only when the
+   * current track is baidu — stop it and return to a built-in demo. Other
+   * sources keep their tracks, favorites and progress.
+   */
+  const resetBaiduSession = useCallback((authMessage = "") => {
+    baiduEpochRef.current += 1;
+    baiduPollBusyRef.current = false;
+    if (baiduPollTimerRef.current !== null) {
+      window.clearInterval(baiduPollTimerRef.current);
+      baiduPollTimerRef.current = null;
     }
-    return status;
+    if (baiduLoginTimeoutRef.current !== null) {
+      window.clearTimeout(baiduLoginTimeoutRef.current);
+      baiduLoginTimeoutRef.current = null;
+    }
+    setBaiduConnecting(false);
+
+    // Clear old directories, pagination and the auto-entry marker.
+    setBaiduPathStack([]);
+    setBaiduNodes({});
+    autoEnteredSessionRef.current = null;
+
+    // Compute stale ids from the render-synced ref; never set other state
+    // inside a state updater or trigger playback side effects there.
+    const baiduIds = tracksRefForError.current
+      .filter((t) => t.kind === "baidu")
+      .map((t) => t.id);
+    if (baiduIds.length > 0) {
+      setFavorites((prev) => {
+        if (!baiduIds.some((id) => prev.has(id))) return prev;
+        const next = new Set(prev);
+        baiduIds.forEach((id) => next.delete(id));
+        return next;
+      });
+      setTracks((prev) =>
+        prev.some((t) => t.kind === "baidu") ? prev.filter((t) => t.kind !== "baidu") : prev,
+      );
+    }
+
+    // Stop a currently playing baidu track and fall back to the built-in demo
+    // (or the next non-baidu track). Switching current id detaches the media
+    // element through the shared playback effect; other sources are untouched.
+    const currentTrack = tracksRefForError.current.find((t) => t.id === currentIdRef.current);
+    if (currentTrack?.kind === "baidu") {
+      playIntentRef.current = false;
+      const fallback =
+        tracksRefForError.current.find((t) => t.kind === "demo") ??
+        tracksRefForError.current.find((t) => t.kind !== "baidu") ??
+        null;
+      setCurrentId(fallback ? fallback.id : "");
+    }
+
+    const disconnected: BaiduStatus | null = baiduStatusRef.current
+      ? { ...baiduStatusRef.current, connected: false, sessionId: undefined, roots: [] }
+      : null;
+    baiduStatusRef.current = disconnected;
+    setBaiduStatus(disconnected);
+    setBaiduAuthMessage(authMessage);
+    setBaiduStatusError("");
   }, []);
 
-  const refreshBaiduStatus = useCallback(async (): Promise<BaiduStatus | null> => {
-    try {
-      const status = await baiduRequest<BaiduStatus>("/status");
-      applyBaiduStatus(status);
-      return status;
-    } catch (err) {
-      const unavailable = err instanceof Error && (err as Error & { unavailable?: boolean }).unavailable;
-      setBaiduStatusState(unavailable ? "error" : "ok");
-      setBaiduStatusError(
-        unavailable
-          ? "本机网盘服务未运行。请在 player 目录运行 npm run dev:baidu 后重试。"
-          : err instanceof Error
-            ? err.message
-            : "无法获取网盘状态。",
-      );
-      return null;
+  const applyBaiduStatus = useCallback((status: BaiduStatus) => {
+    const prev = baiduStatusRef.current;
+    // A fresh auth success rotates sessionId; old media URLs then 401, so the
+    // previous session's dirs/tracks/favorites are discarded (other sources
+    // stay intact).
+    if (
+      status.connected &&
+      status.sessionId &&
+      prev?.connected &&
+      prev.sessionId &&
+      prev.sessionId !== status.sessionId
+    ) {
+      resetBaiduSession("");
     }
-  }, [applyBaiduStatus]);
+    // The service explicitly reports disconnected after we were connected:
+    // the old session is gone, so invalidate its data and playback.
+    if (!status.connected && (prev?.connected || Boolean(prev?.sessionId))) {
+      resetBaiduSession(status.error || "网盘连接已断开，请重新连接。");
+    }
+    baiduStatusRef.current = status;
+    setBaiduStatus(status);
+    setBaiduStatusState("ok");
+    setBaiduStatusError("");
+    if (status.connected) setBaiduAuthMessage("");
+    return status;
+  }, [resetBaiduSession]);
 
-  // Initial status probe: the plain static dev environment simply shows the
-  // "service not configured" guidance and keeps all local/demo features.
+  const refreshBaiduStatus = useCallback(
+    async (options?: { silent?: boolean }): Promise<BaiduStatus | null> => {
+      if (!options?.silent) setBaiduStatusState("loading");
+      const epoch = baiduEpochRef.current;
+      try {
+        const status = await baiduRequest<BaiduStatus>("/status");
+        if (epoch !== baiduEpochRef.current) return null;
+        applyBaiduStatus(status);
+        return status;
+      } catch (err) {
+        if (epoch !== baiduEpochRef.current) return null;
+        const message = baiduErrorMessage(err);
+        const unavailable = err instanceof Error && (err as Error & { unavailable?: boolean }).unavailable === true;
+        setBaiduStatusState(unavailable ? "error" : "ok");
+        setBaiduStatusError(message);
+        return null;
+      }
+    },
+    [applyBaiduStatus],
+  );
+
+  // Only probe /status when the Baidu panel itself is open (add sheet on the
+  // baidu tab). Closing/reopening or switching back re-runs the probe.
+  const baiduPanelActive = sheet === "add" && addTab === "baidu";
   useEffect(() => {
+    if (!baiduPanelActive) return;
     void refreshBaiduStatus();
-  }, [refreshBaiduStatus]);
+  }, [baiduPanelActive, refreshBaiduStatus]);
+
+  // The Baidu panel has no text inputs; a focus steal during the library
+  // exit animation can otherwise pop the simulated keyboard back up.
+  useEffect(() => {
+    if (baiduPanelActive && keyboard.visible) keyboard.hide();
+  }, [baiduPanelActive, keyboard]);
 
   // Poll while the login popup is open, and re-check when the original window
-  // regains focus (user returns from the consent page).
+  // regains focus (user returns from the consent page). A busy flag prevents
+  // overlapping polls; success / status.error / timeout / cancel / unmount all
+  // stop the loop.
   useEffect(() => {
     if (!baiduConnecting) return;
-    const tick = () => {
-      void refreshBaiduStatus().then((status) => {
-        if (status?.connected) setBaiduConnecting(false);
-      });
+    let disposed = false;
+
+    const tick = async () => {
+      if (baiduPollBusyRef.current) return;
+      baiduPollBusyRef.current = true;
+      try {
+        const status = await refreshBaiduStatus({ silent: true });
+        if (disposed) return;
+        if (status?.connected) {
+          setBaiduConnecting(false);
+          return;
+        }
+        if (status?.error) {
+          setBaiduConnecting(false);
+          setBaiduAuthMessage(status.error);
+        }
+      } finally {
+        baiduPollBusyRef.current = false;
+      }
     };
-    baiduPollTimerRef.current = window.setInterval(tick, 2000);
-    const onFocus = () => tick();
+
+    baiduPollTimerRef.current = window.setInterval(() => {
+      void tick();
+    }, 2000);
+    const onFocus = () => {
+      void tick();
+    };
     window.addEventListener("focus", onFocus);
     document.addEventListener("visibilitychange", onFocus);
+
+    baiduLoginTimeoutRef.current = window.setTimeout(() => {
+      if (disposed) return;
+      setBaiduConnecting(false);
+      setBaiduAuthMessage("等待百度授权超时，请重新连接。");
+    }, BAIDU_LOGIN_TIMEOUT_MS);
+
     return () => {
-      if (baiduPollTimerRef.current) window.clearInterval(baiduPollTimerRef.current);
-      baiduPollTimerRef.current = null;
+      disposed = true;
+      baiduPollBusyRef.current = false;
+      if (baiduPollTimerRef.current !== null) {
+        window.clearInterval(baiduPollTimerRef.current);
+        baiduPollTimerRef.current = null;
+      }
+      if (baiduLoginTimeoutRef.current !== null) {
+        window.clearTimeout(baiduLoginTimeoutRef.current);
+        baiduLoginTimeoutRef.current = null;
+      }
       window.removeEventListener("focus", onFocus);
       document.removeEventListener("visibilitychange", onFocus);
     };
   }, [baiduConnecting, refreshBaiduStatus]);
 
-  // Close/release the popup reference on unmount.
+  // Release the popup and invalidate work on unmount.
   useEffect(() => {
     return () => {
-      baiduLoginWindowRef.current?.close();
+      baiduEpochRef.current += 1;
+      if (baiduPollTimerRef.current !== null) window.clearInterval(baiduPollTimerRef.current);
+      if (baiduLoginTimeoutRef.current !== null) window.clearTimeout(baiduLoginTimeoutRef.current);
+      try {
+        baiduLoginWindowRef.current?.close();
+      } catch {
+        /* popup may already be gone */
+      }
     };
   }, []);
 
   const startBaiduLogin = useCallback(() => {
     setBaiduAuthMessage("");
-    setBaiduNotice("");
     // New tab with noopener; the callback page guides the user back here.
+    // With noopener window.open returns null, so cancel only stops polling.
     const win = window.open(baiduLoginUrl(), "_blank", "noopener");
     baiduLoginWindowRef.current = win;
     setBaiduConnecting(true);
@@ -730,62 +861,33 @@ export default function Prototype() {
   }, []);
 
   const disconnectBaidu = useCallback(async () => {
+    // Only a successful logout (the service answers 204) is reported as done;
+    // a network failure is called out explicitly, but local state is still
+    // cleared because the user asked to disconnect.
+    let serverLogoutOk = false;
     try {
       await baiduRequest("/logout", { method: "POST" });
-    } catch {
-      // Even if the service is unreachable, clear local baidu state below.
+      serverLogoutOk = true;
+    } catch (err) {
+      showToast(
+        "断开请求未送达",
+        err instanceof Error && err.message
+          ? `无法连接本机网盘服务：${err.message}。本地网盘内容已清除。`
+          : "无法连接本机网盘服务，本地网盘内容已清除。",
+      );
     }
-    setBaiduConnecting(false);
-    setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined, roots: [] } : prev));
-    setBaiduPathStack([]);
-    setBaiduNodes({});
-    setBaiduNotice("");
-    // Remove every real baidu track and stop it if currently playing; other
-    // sources (demo/local/http) are preserved.
-    setTracks((prev) => {
-      const baiduIds = new Set(prev.filter((t) => t.kind === "baidu").map((t) => t.id));
-      const next = prev.filter((t) => t.kind !== "baidu");
-      setFavorites((fav) => {
-        const n = new Set(fav);
-        baiduIds.forEach((id) => n.delete(id));
-        return n;
-      });
-      if (baiduIds.has(currentIdRef.current)) {
-        const fallback = next[0];
-        if (fallback) {
-          playIntentRef.current = false;
-          setCurrentId(fallback.id);
-        } else {
-          playIntentRef.current = false;
-          setCurrentId("");
-          setPlaying(false);
-          const el = audioRef.current;
-          if (el) {
-            el.pause();
-            el.removeAttribute("src");
-            el.load();
-          }
-        }
-      }
-      return next;
-    });
-    showToast("已断开百度网盘", "网盘中的曲目已从媒体库移除。");
-  }, [showToast]);
+    resetBaiduSession("");
+    if (serverLogoutOk) {
+      showToast("已断开百度网盘", "网盘中的曲目已从媒体库移除。");
+    }
+  }, [resetBaiduSession, showToast]);
 
   /* --------------------------- baidu folder browser ------------------------ */
 
-  const patchBaiduNode = useCallback((path: string, patch: Partial<BaiduNode>) => {
-    setBaiduNodes((prev) => {
-      const existing = prev[path];
-      if (!existing) return prev;
-      return { ...prev, [path]: { ...existing, ...patch } };
-    });
-  }, []);
-
   const loadBaiduDir = useCallback(
     async (dir: string, start = 0, append = false) => {
-      const seq = ++baiduReqSeqRef.current;
-      setBaiduNotice("");
+      const epoch = baiduEpochRef.current;
+      const seq = ++baiduDirSeqRef.current;
       setBaiduNodes((prev) => {
         const existing = prev[dir];
         return {
@@ -799,7 +901,8 @@ export default function Prototype() {
         const result = await baiduRequest<BaiduListResult>(
           `/list?dir=${encodeURIComponent(dir)}&start=${start}`,
         );
-        if (seq !== baiduReqSeqRef.current) return; // stale response; newer navigation won
+        // A cleanup (epoch) or a newer navigation (seq) supersedes this page.
+        if (epoch !== baiduEpochRef.current || seq !== baiduDirSeqRef.current) return;
         setBaiduNodes((prev) => {
           const existing = prev[dir];
           const entries = append && existing ? [...existing.entries, ...result.items] : result.items;
@@ -810,6 +913,8 @@ export default function Prototype() {
               name: dir.split("/").filter(Boolean).pop() || "全部文件",
               entries,
               start,
+              // Keep nextStart even when this page contains zero visible media:
+              // the empty page must still be able to load the next page.
               nextStart: result.nextStart,
               loadingMore: false,
               loaded: true,
@@ -817,22 +922,16 @@ export default function Prototype() {
             },
           };
         });
-        if (result.items.length === 0 && !append) {
-          // empty handled by UI
-        }
       } catch (err) {
-        if (seq !== baiduReqSeqRef.current) return;
+        if (epoch !== baiduEpochRef.current || seq !== baiduDirSeqRef.current) return;
         const status = err instanceof Error ? (err as Error & { status?: number }).status : undefined;
-        const message =
-          status === 401
-            ? "网盘授权已过期，请重新连接。"
-            : err instanceof Error
-              ? err.message
-              : "读取目录失败，请重试。";
         if (status === 401) {
-          setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
-          setBaiduAuthMessage(message);
+          // Unified session break: invalidate in-flight work, clear old dirs
+          // and baidu tracks, and fall back from a playing baidu track.
+          resetBaiduSession("网盘授权已过期，请重新连接。");
+          return;
         }
+        const message = baiduErrorMessage(err);
         setBaiduNodes((prev) => {
           const existing = prev[dir];
           return {
@@ -851,7 +950,7 @@ export default function Prototype() {
         });
       }
     },
-    [],
+    [resetBaiduSession],
   );
 
   const enterBaiduRoot = useCallback(
@@ -872,9 +971,10 @@ export default function Prototype() {
 
   const backBaiduDir = useCallback(() => {
     setBaiduPathStack((prev) => {
-      if (prev.length <= 1) return prev;
-      const next = prev.slice(0, -1);
-      return next;
+      if (prev.length > 1) return prev.slice(0, -1);
+      // At the root of a multi-root account, back returns to the root list.
+      if (prev.length === 1 && (baiduStatusRef.current?.roots.length ?? 0) > 1) return [];
+      return prev;
     });
   }, []);
 
@@ -886,9 +986,9 @@ export default function Prototype() {
   }, [baiduPathStack, baiduNodes, loadBaiduDir]);
 
   // After a fresh connection: a single authorized root enters directly; with
-  // multiple roots the user picks one. Track the session so a re-auth (new id)
-  // re-runs this exactly once.
-  const autoEnteredSessionRef = useRef<string | null>(null);
+  // multiple roots the user picks one. autoEnteredSessionRef (declared with
+  // the other baidu refs) tracks the session so a re-auth (new id) re-runs
+  // this exactly once; resetBaiduSession clears it.
   useEffect(() => {
     if (!baiduStatus?.connected || !baiduStatus.sessionId) return;
     if (autoEnteredSessionRef.current === baiduStatus.sessionId) return;
@@ -1125,65 +1225,61 @@ export default function Prototype() {
   /* ------------------------------ adding media ----------------------------- */
 
   const addTracks = useCallback(
-    (incoming: Track[], options?: { autoplayFirst?: boolean; dedupe?: boolean }) => {
+    (incoming: Track[]) => {
       if (incoming.length === 0) return;
-      let addedCount = incoming.length;
-      setTracks((prev) => {
-        // Baidu selections dedupe by sessionId + fs_id inside the track id;
-        // other sources keep their existing append behaviour.
-        const existing = new Set(options?.dedupe ? prev.map((t) => t.id) : []);
-        const fresh = options?.dedupe ? incoming.filter((t) => !existing.has(t.id)) : incoming;
-        addedCount = fresh.length;
-        if (fresh.length === 0) return prev;
-        return [...prev, ...fresh];
-      });
+      setTracks((prev) => [...prev, ...incoming]);
       setFilter("all");
-      if (options?.autoplayFirst !== false) {
-        // User-added files start immediately; imported video defaults to 只听.
-        setMode("listen");
-        const first = incoming[0];
-        if (first.id === currentIdRef.current) {
-          void handlePlay();
-        } else {
-          playIntentRef.current = true;
-          setCurrentId(first.id);
-        }
-        showToast(
-          addedCount > 0 ? `已添加 ${addedCount} 首` : "该曲目已在媒体库",
-          incoming[0].title,
-        );
+      // User-added files start immediately; imported video defaults to 只听.
+      setMode("listen");
+      const first = incoming[0];
+      if (first.id === currentIdRef.current) {
+        void handlePlay();
+      } else {
+        playIntentRef.current = true;
+        setCurrentId(first.id);
       }
+      showToast(`已添加 ${incoming.length} 首`, first.title);
     },
-    [showToast],
+    [handlePlay, showToast],
   );
 
-  /** Select one real baidu entry: dedupe by session+fs_id and play via shared path. */
+  /**
+   * Select one real baidu entry. Dedup is by session+fs_id inside the track id:
+   * an existing track is reused through playTrack (same track restarts via
+   * handlePlay), otherwise the record is appended and playTrack starts it.
+   */
   const selectBaiduEntry = useCallback(
     (entry: BaiduEntry) => {
-      const sessionId = baiduStatus?.sessionId;
+      const sessionId = baiduStatusRef.current?.sessionId ?? baiduStatus?.sessionId;
       if (!sessionId) {
         setBaiduAuthMessage("连接已失效，请重新连接百度网盘。");
         return;
       }
       const id = baiduTrackKey(sessionId, entry.id);
-      const track: Track = {
-        id,
-        title: entry.name.replace(/\.[^.]+$/, "") || entry.name,
-        artist: "百度网盘",
-        sourceLabel: "百度网盘",
-        kind: "baidu",
-        src: baiduMediaUrl(sessionId, entry.id),
-        duration: 0,
-        peaks: makePeaks(hashStringSeed(entry.id)),
-        video: entry.video,
-        baiduFsId: entry.id,
-        baiduSessionId: sessionId,
-        baiduPath: entry.path,
-        sizeLabel: entry.size ? formatSize(entry.size) : undefined,
-      };
-      addTracks([track], { dedupe: true });
+      if (!tracksRefForError.current.some((t) => t.id === id)) {
+        const track: Track = {
+          id,
+          title: entry.name.replace(/\.[^.]+$/, "") || entry.name,
+          artist: "百度网盘",
+          sourceLabel: "百度网盘",
+          kind: "baidu",
+          src: baiduMediaUrl(sessionId, entry.id),
+          duration: 0,
+          peaks: makePeaks(hashStringSeed(entry.id)),
+          video: entry.video,
+          baiduFsId: entry.id,
+          baiduSessionId: sessionId,
+          baiduPath: entry.path,
+          sizeLabel: entry.size ? formatSize(entry.size) : undefined,
+        };
+        setTracks((prev) => (prev.some((t) => t.id === id) ? prev : [...prev, track]));
+        setFilter("all");
+        setMode("listen");
+      }
+      setSheet(null);
+      playTrack(id, true);
     },
-    [baiduStatus?.sessionId, addTracks],
+    [baiduStatus?.sessionId, playTrack],
   );
 
   const handleLocalFiles = (files: FileList | null) => {
@@ -1604,18 +1700,41 @@ export default function Prototype() {
       const failedTrack = tracksRefForError.current.find((t) => t.id === failedId);
       if (failedTrack?.kind === "baidu" && failedTrack.baiduSessionId) {
         // Probe the media URL to distinguish an expired session (401) from a
-        // plain unsupported format. The media element itself hides status codes.
-        fetch(failedTrack.src, { method: "HEAD" })
+        // file-level permission problem (403) or a plain unsupported format.
+        // The media element hides status codes. Capture the session epoch and
+        // the exact failing track so a late HEAD reply after reconnect /
+        // disconnect / switching tracks is ignored.
+        const epoch = baiduEpochRef.current;
+        const failedSrc = failedTrack.src;
+        fetch(failedSrc, { method: "HEAD" })
           .then((res) => {
-            if (res.status === 401 || res.status === 403) {
-              setLoadError("百度网盘授权已过期，请重新连接后再播放。");
-              setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
-              setBaiduAuthMessage("授权已过期，请重新连接百度网盘。");
+            if (epoch !== baiduEpochRef.current) return;
+            if (currentIdRef.current !== failedId) return;
+            const elNow = audioRef.current;
+            let sameTrack = false;
+            try {
+              sameTrack = Boolean(elNow && elNow.src && new URL(failedSrc, window.location.href).href === elNow.src);
+            } catch {
+              sameTrack = false;
+            }
+            if (!sameTrack) return;
+            if (res.status === 401) {
+              // Session itself expired: invalidate tracks/dirs and fall back.
+              resetBaiduSession("授权已过期，请重新连接百度网盘。");
+              showToast("百度网盘授权已过期", "请重新连接后再播放。");
+            } else if (res.status === 403) {
+              // This single file is forbidden/removed upstream; the connection
+              // and the rest of the queue remain valid.
+              setLoadError("该网盘文件无播放权限或已被移除，请更换其他文件。");
             } else {
               setLoadError("网盘媒体暂时无法播放，可重试或重新连接。");
             }
           })
-          .catch(() => setLoadError("网盘媒体加载失败：服务不可用或网络异常。"));
+          .catch(() => {
+            if (epoch !== baiduEpochRef.current) return;
+            if (currentIdRef.current !== failedId) return;
+            setLoadError("网盘媒体加载失败：本机网盘服务不可用或网络异常，请检查 127.0.0.1:8787 后重试。");
+          });
         return;
       }
       setLoadError("媒体加载失败：格式可能不受支持，或来源无法访问。");
@@ -1636,7 +1755,7 @@ export default function Prototype() {
       el.removeEventListener("ended", onEnded);
       el.removeEventListener("error", onError);
     };
-  }, [goNext]);
+  }, [goNext, resetBaiduSession, showToast]);
 
   // Keep duration in sync if the track record carries a known length.
   useEffect(() => {
@@ -2011,7 +2130,7 @@ export default function Prototype() {
             <span className="ty-source-name">本地文件</span>
             <span className="ty-source-desc">多选音视频</span>
           </button>
-          <button type="button" className="ty-source-card" onClick={() => { setAddTab("baidu"); setSheet("add"); }}>
+          <button type="button" className="ty-source-card" onClick={() => { setAddTab("baidu"); openSheet("add"); }}>
             <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
             <span className="ty-source-name">百度网盘</span>
             <span className="ty-source-desc">
@@ -2118,47 +2237,56 @@ export default function Prototype() {
           <p className="ty-add-hint">移动端暂不支持本机网盘服务，可使用本地文件或 HTTPS 直链。</p>
         ) : addTab === "baidu" ? (
           <div className="ty-add-panel ty-baidu-panel">
-            {baiduAuthMessage ? (
+            {baiduAuthMessage || baiduStatus?.error ? (
               <div className="ty-baidu-alert" role="alert">
                 <WarningCircle size={17} weight="fill" />
-                <span>{baiduAuthMessage}</span>
+                <span>{baiduAuthMessage || baiduStatus?.error}</span>
               </div>
             ) : null}
 
             {/* ---- Not connected: setup / connect ---- */}
             {!baiduConnected ? (
               <>
-                {baiduServiceUnavailable ? (
+                {baiduChecking ? (
+                  <div className="ty-baidu-checking">
+                    <SpinnerGap size={19} className="ty-spin" /> 正在检测本机网盘服务…
+                  </div>
+                ) : null}
+                {baiduStatusError && !baiduServiceUnavailable && !baiduChecking ? (
+                  <div className="ty-baidu-status-error" role="alert">
+                    <WarningCircle size={17} weight="fill" />
+                    <span>{baiduStatusError}</span>
+                  </div>
+                ) : null}
+                {!baiduChecking && baiduServiceUnavailable ? (
                   <div className="ty-baidu-setup">
                     <span className="ty-baidu-setup-icon"><Cloud size={24} weight="fill" /></span>
                     <strong>本机网盘服务未运行</strong>
                     <p>
-                      真实百度网盘需要先启动本机配套服务：在 <code>player</code> 目录执行
+                      先在 <code>player/.env</code> 配置 <code>BAIDU_APP_KEY</code>、<code>BAIDU_SECRET_KEY</code>，再运行
                       <code className="ty-code-block">npm run dev:baidu</code>
-                      ，并在 <code>player/.env</code> 配置 <code>BAIDU_APP_KEY</code> 与
-                      <code> BAIDU_SECRET_KEY</code>（固定端口 127.0.0.1:8787）。
+                      （本机 API 固定 127.0.0.1:8787），然后重试。
+                    </p>
+                    <p className="ty-add-hint">
+                      <Info size={14} /> 播放器页面请从 http://127.0.0.1:5181 打开；8787 是网盘 API，不能作为播放器地址。
                     </p>
                     <button type="button" className="ty-soft-block ty-baidu-retry" onClick={() => void refreshBaiduStatus()}>
                       <ArrowCounterClockwise size={15} weight="bold" /> 重试连接状态
                     </button>
-                    <p className="ty-add-hint">
-                      <Info size={14} /> 未配置服务也不影响播放下面的内置演示与本地 / HTTP 音乐。
-                    </p>
                   </div>
-                ) : !baiduConfigured ? (
+                ) : !baiduChecking && !baiduConfigured ? (
                   <div className="ty-baidu-setup">
                     <span className="ty-baidu-setup-icon"><Cloud size={24} weight="fill" /></span>
                     <strong>尚未配置百度网盘应用</strong>
                     <p>
-                      请在 <code>player/.env</code> 填写 <code>BAIDU_APP_KEY</code>、
-                      <code> BAIDU_SECRET_KEY</code>，然后运行 <code>npm run dev:baidu</code>
-                      启动本机服务。配置完成后即可授权连接。
+                      在 <code>player/.env</code> 填写 <code>BAIDU_APP_KEY</code>、<code>BAIDU_SECRET_KEY</code>，保存后重新运行
+                      <code className="ty-code-block">npm run dev:baidu</code>
                     </p>
                     <button type="button" className="ty-soft-block ty-baidu-retry" onClick={() => void refreshBaiduStatus()}>
                       <ArrowCounterClockwise size={15} weight="bold" /> 重新检测
                     </button>
                   </div>
-                ) : (
+                ) : !baiduChecking ? (
                   <div className="ty-baidu-connect-card">
                     <div className="ty-baidu-connect-head">
                       <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
@@ -2167,9 +2295,6 @@ export default function Prototype() {
                         <p>授权后可浏览网盘文件夹，直接播放音视频。</p>
                       </div>
                     </div>
-                    {baiduStatus?.error ? (
-                      <p className="ty-field-error"><WarningCircle size={14} /> {baiduStatus.error}</p>
-                    ) : null}
                     {baiduConnecting ? (
                       <div className="ty-baidu-waiting">
                         <SpinnerGap size={18} className="ty-spin" />
@@ -2185,30 +2310,33 @@ export default function Prototype() {
                       <ArrowCounterClockwise size={13} weight="bold" /> 复查连接状态
                     </button>
                   </div>
-                )}
+                ) : null}
 
-                {/* Built-in demo stays available and clearly labelled. */}
-                <div className="ty-demo-banner">
-                  <MusicNotes size={18} weight="fill" />
-                  <div>
-                    <strong>内置演示曲目</strong>
-                    <p>无需连接服务，三首本地样例与示意波形可直接试听。</p>
-                  </div>
-                </div>
-                <ul className="ty-sample-list">
-                  {DEMO_TRACKS.map((t) => (
-                    <li key={t.id}>
-                      <button type="button" className="ty-sample-row" onClick={() => addBaiduSample(t)}>
-                        <TrackThumb track={t} size={42} />
-                        <span className="ty-track-meta">
-                          <span className="ty-track-title">{t.title}</span>
-                          <span className="ty-track-sub">{t.artist} · {formatTime(t.duration)} · 内置演示</span>
-                        </span>
-                        <span className="ty-add-mini"><Play size={15} weight="fill" /></span>
-                      </button>
-                    </li>
-                  ))}
-                </ul>
+                {/* Built-in samples are a separate, collapsible section. */}
+                <details className="ty-baidu-samples">
+                  <summary>
+                    <MusicNotes size={18} weight="fill" />
+                    <span className="ty-demo-summary-text">
+                      <strong>内置演示曲目 · 3 首样例</strong>
+                      <p>无需连接网盘，可直接试听示意波形。</p>
+                    </span>
+                    <CaretRight size={16} weight="bold" className="ty-demo-chevron" />
+                  </summary>
+                  <ul className="ty-sample-list">
+                    {DEMO_TRACKS.map((t) => (
+                      <li key={t.id}>
+                        <button type="button" className="ty-sample-row" onClick={() => addBaiduSample(t)}>
+                          <TrackThumb track={t} size={42} />
+                          <span className="ty-track-meta">
+                            <span className="ty-track-title">{t.title}</span>
+                            <span className="ty-track-sub">{t.artist} · {formatTime(t.duration)} · 内置演示</span>
+                          </span>
+                          <span className="ty-add-mini"><Play size={15} weight="fill" /></span>
+                        </button>
+                      </li>
+                    ))}
+                  </ul>
+                </details>
               </>
             ) : (
               /* ---- Connected: roots / folder browser ---- */
@@ -2236,8 +2364,13 @@ export default function Prototype() {
                 ) : (
                   <>
                     <div className="ty-baidu-breadcrumb">
-                      {baiduPathStack.length > 1 ? (
-                        <button type="button" className="ty-baidu-back" aria-label="返回上级目录" onClick={backBaiduDir}>
+                      {baiduPathStack.length > 0 && (baiduPathStack.length > 1 || baiduRoots.length > 1) ? (
+                        <button
+                          type="button"
+                          className="ty-baidu-back"
+                          aria-label={baiduRoots.length > 1 && baiduPathStack.length === 1 ? "返回授权目录列表" : "返回上级目录"}
+                          onClick={backBaiduDir}
+                        >
                           <CaretLeft size={17} weight="bold" />
                         </button>
                       ) : null}
