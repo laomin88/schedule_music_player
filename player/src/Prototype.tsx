@@ -3142,7 +3142,8 @@ export default function Prototype() {
           const el = audioRef.current;
           if (el) {
             const at = el.currentTime;
-            const nextSrc = result.url;
+            const rate = el.playbackRate;
+            const nextSrc = new URL(result.url, document.baseURI).href;
             playIntentRef.current = true;
             el.src = nextSrc;
             el.load();
@@ -3154,6 +3155,8 @@ export default function Prototype() {
                 if (currentIdRef.current !== id || (el.src !== nextSrc && el.currentSrc !== nextSrc)) return;
                 try {
                   el.currentTime = at;
+                  el.defaultPlaybackRate = rate;
+                  el.playbackRate = rate;
                 } catch {
                   /* seek after metadata is best-effort */
                 }
@@ -3256,10 +3259,11 @@ export default function Prototype() {
           return Array.from(map.values());
         });
         setFilter("all");
-        setMode("listen");
 
         if (added.length > 0) {
+          setMode("listen");
           setSheet(null);
+          applyQueue(null);
           playTrack(added[0].id, true);
           showToast(
             `已导入 ${added.length} 首`,
@@ -3275,6 +3279,7 @@ export default function Prototype() {
             if (el) {
               const wasPlaying = !el.paused;
               const at = el.currentTime;
+              const rate = el.playbackRate;
               const replacedId = currentIdRef.current;
               const nextSrc = currentReplaced.src;
               playIntentRef.current = wasPlaying;
@@ -3292,6 +3297,8 @@ export default function Prototype() {
                   }
                   try {
                     el.currentTime = at;
+                    el.defaultPlaybackRate = rate;
+                    el.playbackRate = rate;
                   } catch {
                     /* seek after metadata is best-effort */
                   }
@@ -3309,7 +3316,7 @@ export default function Prototype() {
         setSyncImportBusy(false);
       }
     },
-    [playTrack, showToast],
+    [applyQueue, playTrack, showToast],
   );
 
   const openSyncFolderPicker = useCallback(() => {
