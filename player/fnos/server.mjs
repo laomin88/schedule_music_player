@@ -21,13 +21,17 @@ export async function application({ home, data, roots = [], directories, audio }
     try { return await task(radio.signal); }
     finally { radio = null; }
   }
-  async function refresh() {
+  async function scanLibrary() {
     const access = directories ? await directories() : {roots, live:false};
     const result = await scan(access.roots);
-    engine.files = result.files;
     warnings = result.warnings;
     folders = result.folders;
     live = access.live;
+    engine.updateCatalog(result);
+  }
+  function refresh() {
+    scanning ??= scanLibrary().finally(() => { scanning = null; });
+    return scanning;
   }
   await refresh();
   async function post(route, body, user) {
@@ -63,8 +67,7 @@ export async function application({ home, data, roots = [], directories, audio }
         return outputs;
       });
       case '/refresh':
-        scanning ??= refresh().finally(() => { scanning = null; });
-        await scanning;
+        await refresh();
         return library();
       case '/output': {
         const speaker = outputs.speakers.find(s => s.address === body.address);
@@ -73,6 +76,9 @@ export async function application({ home, data, roots = [], directories, audio }
         break;
       }
       case '/plan': engine.edit(body); break;
+      case '/playlist':
+        engine.editPlaylist(body);
+        return library();
       case '/play':
         void engine.start(body.ids ?? [body.id], null, false,
           {index:body.index, mode:body.mode, position:body.position, speed:body.speed});
@@ -84,7 +90,11 @@ export async function application({ home, data, roots = [], directories, audio }
     }
     return engine.status();
   }
-  const library = () => ({ tracks: Array.from(engine.files.values(), ({ id, title, folder, rootId, path }) => ({ id, title, folder, rootId, video: mediaType(path)?.startsWith('video/') })), warnings, folders, live, fnos: !!directories });
+  const library = () => ({
+    tracks: Array.from(engine.files.values(), ({ id, title, folder, rootId, path }) => ({ id, title, folder, rootId, video: mediaType(path)?.startsWith('video/') })),
+    playlists: engine.data.playlists.map(({ excluded, ...list }) => list),
+    version: engine.libraryVersion, warnings, folders, live, fnos: !!directories,
+  });
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
@@ -141,8 +151,14 @@ export async function application({ home, data, roots = [], directories, audio }
   };
   const interval = setInterval(tick, 1000);
   interval.unref();
+  const sync = setInterval(() => {
+    if (!engine.data.playlists.some(list => list.sources?.length)) return;
+    refresh().catch(error => console.error('歌单同步失败', error));
+  }, 60_000);
+  sync.unref();
   function shutdown() {
     clearInterval(interval);
+    clearInterval(sync);
     radio?.abort();
     engine.stop();
     server.close();

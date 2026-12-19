@@ -49,7 +49,7 @@
   .switch { width:43px; background:#e2ddeb; padding:3px; border-radius:18px; justify-content:flex-start }
   .switch::before { content:''; width:20px; height:20px; border-radius:50%; background:white }
   .switch[aria-checked=true] { background:var(--purple); justify-content:flex-end }
-  dialog { width:min(460px,95%); color:inherit; padding:22px; border:none; max-height:94dvh }
+  dialog { width:min(460px,95%); color:inherit; padding:22px; border:none; max-height:94dvh; overflow-wrap:anywhere }
   dialog::backdrop { background:#21103555; backdrop-filter:blur(4px) }
   dialog label,dialog b,dialog strong { display:block; font-size:14px; font-weight:550 }
   dialog label { margin:14px 0 }
@@ -111,7 +111,7 @@ html[data-fnos] .sheet-content > .ty-sheet-scroll { position:static; overflow:vi
 .nas-board main { padding-top:16px }
 .nas-board aside { gap:15px }
 .nas-board aside img { width:min(75%,215px) }
-.nas-board .primary { white-space:nowrap }
+.nas-board .primary { white-space:nowrap; flex-shrink:0 }
 .fn-send,.fn-controls { width:100%; grid-column:1/-1; overflow-wrap:anywhere }
 .fn-send small { margin-top:6px }
 .fn-controls { text-align:left; font-size:14px }
@@ -175,13 +175,24 @@ html[data-fnos] .sheet-content > .ty-sheet-scroll { position:static; overflow:vi
 .fn-library-tools .fn-pick:hover { background:#e9dcff }
 .fn-library-filters { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr); align-items:stretch; gap:10px; margin:14px 0 6px }
 .fn-library-filters .search { margin:0; min-width:0 }
-.fn-folders { display:flex; align-items:center; gap:7px; border:1px solid #dfd7f0; background:#fbfaff; color:#7743cf; padding:0 10px; border-radius:10px }
+.nas-board .fn-folders { display:flex; align-items:center; gap:7px; border:1px solid #dfd7f0; background:#fbfaff; color:#7743cf; padding:0 10px; margin:0; border-radius:10px }
 #root .fn-folders select { flex:1; margin:0; border:0; padding:0; font-size:14px; color:#514264; min-height:40px; text-overflow:ellipsis; cursor:pointer }
 .fn-folder-actions { justify-content:space-between; margin-top:12px; padding:3px; border-radius:14px; background:#f7f3ff }
 .fn-folder-actions button { flex:1; white-space:nowrap }
+.nas-board dialog .fn-library-filters { grid-template-columns:100%; gap:8px; margin-top:10px }
+.nas-board .fn-playlist-editor .options { max-height:clamp(150px,94dvh - 438px,400px) }
+.fn-playlist-editor:has(.fn-sync) .options { max-height:clamp(130px,94dvh - 550px,330px) }
+.fn-sync { margin:12px 0 8px; padding:12px; border-radius:14px; background:#f7f3ff }
+.nas-board .fn-sync label { display:flex; align-items:center; gap:6px; margin:6px 0; cursor:pointer }
+.nas-board .fn-selection { flex-wrap:wrap; gap:4px }
+.fn-selection [role=group] { background:#f5f0ff; border-radius:12px; padding:3px }
+.fn-selection [aria-pressed] { color:#776d8a; padding:5px 10px; border-radius:9px }
+.fn-selection [aria-pressed=true] { color:var(--purple); background:white; box-shadow:0 1px 5px #57399720 }
+.fn-selection button { white-space:nowrap }
 .fn-notice { margin-top:10px; font-size:13px; padding:10px 12px; background:#f6f1ff; color:#61399a; border-radius:12px; line-height:1.65 }
 @media(max-width:960px) {
   .fn-library-filters { grid-template-columns:100% }
+  .fn-folder-actions { display:grid; grid-template-columns:1fr 1fr }
   .fn-library-tools button,.fn-folder-actions button { padding:7px 4px; gap:4px; font-size:13px }
   .fn-library-tools .fn-pick { padding:8px }
   .fn-library-tools svg,.fn-folder-actions svg { font-size:17px }

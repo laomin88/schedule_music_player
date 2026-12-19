@@ -15,7 +15,7 @@ for (const event of ['install', 'upgrade', 'uninstall', 'config']) {
     writeFileSync(resolve(stage, 'cmd', event + '_' + step), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
   }
 }
-for (const file of ['fnos/server.mjs', 'fnos/folders.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'fnos/media.mjs', 'src/schedule.ts', 'server/share.ts', 'src/share/resolver.ts']) {
+for (const file of ['fnos/server.mjs', 'fnos/folders.mjs', 'fnos/ui/folders.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'fnos/media.mjs', 'src/schedule.ts', 'src/playlists.ts', 'server/share.ts', 'src/share/resolver.ts']) {
   cpSync(resolve(dir, '..', file), resolve(app, file));
 }
 cpSync(resolve(dir, '../../LICENSE'), resolve(app, 'LICENSE'));

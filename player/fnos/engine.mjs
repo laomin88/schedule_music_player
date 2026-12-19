@@ -3,7 +3,9 @@ import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
 import { readdir, realpath } from 'node:fs/promises';
 import { basename, extname, join, relative } from 'node:path';
 import { isPlayAction, collectDue, draftToSchedule, localDateKey, nextOccurrence, REPEAT_OPTIONS, validateDraft } from '../src/schedule.ts';
+import { MAX_PLAYLIST_ITEMS, normalizePlaylistName, validatePlaylistName } from '../src/playlists.ts';
 import { mediaType } from './media.mjs';
+import { filterTracks, folderOptions } from './ui/folders.mjs';
 import * as bluetooth from './audio.mjs';
 
 export async function scan(roots) {
@@ -46,13 +48,17 @@ export async function scan(roots) {
   return { files, folders, warnings: warnings.slice(0, 4) };
 }
 
+function validSelection(ids, files) {
+  return Array.isArray(ids) && ids.length <= MAX_PLAYLIST_ITEMS &&
+    ids.every(id => files.has(id)) && new Set(ids).size === ids.length;
+}
+
 export function plan(input, files, previous, now) {
   const { hour, minute, repeat, date, weekdays, durationMinutes, ids, action } = input;
   if (!['play', 'stop', 'pause', 'play-current', 'next', 'prev'].includes(action) || !REPEAT_OPTIONS.some(o => o.value === repeat) ||
       !Array.isArray(weekdays) || weekdays.length > 7 || weekdays.some(d => !Number.isInteger(d) || d < 0 || d > 6) ||
       (repeat === 'once' && typeof date !== 'string')) throw new Error('请检查时间和重复周期。');
-  if (action === 'play' && (!Array.isArray(ids) || !ids.length || ids.length > 500 ||
-      ids.some(id => !files.has(id)) || new Set(ids).size !== ids.length)) throw new Error('请选择 1 至 500 首有效曲目。');
+  if (action === 'play' && (!validSelection(ids, files) || !ids.length)) throw new Error('请选择 1 至 500 首有效曲目。');
   const draft = { hour, minute, repeat, date, weekdays, durationMinutes,
     action: action === 'play' ? 'play-playlist' : action === 'stop' ? 'pause' : action, playlistId: 'selection' };
   const errors = validateDraft(draft, now);
@@ -77,10 +83,16 @@ export class Engine {
     this.path = path;
     this.audio = audio;
     this.files = new Map();
+    this.folderIndex = new Map();
+    this.libraryVersion = Date.now();
     this.playback = { state: 'idle' };
     this.data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) :
       { version: 1, speaker: null, volume: 20, schedules: [], fired: {}, events: [] };
-    if (this.data.version !== 1 || !Array.isArray(this.data.schedules)) throw new Error('无法识别听屿配置，未改写。');
+    // Version 1 installs before 0.2.4 had no NAS playlists.
+    if (this.data.playlists === undefined) this.data.playlists = [];
+    if (this.data.version !== 1 || !Array.isArray(this.data.schedules) || !Array.isArray(this.data.playlists)) {
+      throw new Error('无法识别听屿配置，未改写。');
+    }
   }
 
   save(update) {
@@ -88,6 +100,7 @@ export class Engine {
     writeFileSync(this.path + '.tmp', JSON.stringify(next), { mode: 0o600, flush: true });
     renameSync(this.path + '.tmp', this.path);
     this.data = next;
+    if (update.playlists) this.libraryVersion++;
   }
 
   log(message) {
@@ -98,7 +111,7 @@ export class Engine {
   status(now = Date.now()) {
     const { speaker, volume, schedules, events } = this.data;
     return { now, date: localDateKey(now), zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
-      speaker, volume, events, sleep: this.sleep ?? null,
+      speaker, volume, events, sleep: this.sleep ?? null, libraryVersion: this.libraryVersion,
       playback: { ...this.playback, position: this.position(now) },
       schedules: schedules.map(item => ({
         ...item, next: nextOccurrence(item, now), missing: item.ids.some(id => !this.files.has(id)),
@@ -124,6 +137,81 @@ export class Engine {
       updated = plan(input, this.files, old, now);
     } else throw new Error('未知操作。');
     this.save({ schedules: old ? schedules.map(s => s === old ? updated : s) : [...schedules, updated] });
+  }
+
+  // Match only the latest authorized scan. A missing folder never means "all tracks".
+  folderMembers(sources) {
+    const tracks = [...this.files.values()];
+    const matches = new Set();
+    for (const { folder, query } of sources) {
+      const option = this.folderIndex.get(folder);
+      if (!option) continue;
+      for (const track of filterTracks(tracks, option, query)) matches.add(track.id);
+    }
+    return matches;
+  }
+
+  updateCatalog({ files, folders }) {
+    if (files.size !== this.files.size || [...files.values()].some(t => {
+      const old = this.files.get(t.id);
+      return !old || old.rootId !== t.rootId || old.folder !== t.folder;
+    })) this.libraryVersion++;
+    this.files = files;
+    const options = folderOptions({ folders, tracks:files.values() });
+    this.folderIndex = new Map(options.map(option => [option.key, option]));
+
+    let changed = false;
+    const playlists = this.data.playlists.map(list => {
+      if (!list.sources?.length || list.ids.length >= MAX_PLAYLIST_ITEMS) return list;
+      const skip = new Set([...list.ids, ...(list.excluded ?? [])]);
+      const ids = [...list.ids];
+      for (const id of this.folderMembers(list.sources)) {
+        if (!skip.has(id)) ids.push(id);
+        if (ids.length === MAX_PLAYLIST_ITEMS) break;
+      }
+      if (ids.length === list.ids.length) return list;
+      changed = true;
+      return { ...list, ids, revision:list.revision + 1 };
+    });
+    if (changed) this.save({ playlists });
+  }
+
+  editPlaylist({ op, id, revision, name, ids, sources }) {
+    const { playlists } = this.data;
+    const old = playlists.find(list => list.id === id);
+    if (id !== undefined && (!old || old.revision !== revision)) {
+      throw new Error('歌单已更改或删除，请刷新页面后重试。');
+    }
+    if (op === 'delete' && old) {
+      this.save({ playlists: playlists.filter(list => list !== old) });
+      return;
+    }
+    if (op !== 'save') throw new Error('未知歌单操作。');
+    const error = validatePlaylistName(typeof name === 'string' ? name : '', playlists, id);
+    if (error) throw new Error(error);
+    if (!validSelection(ids, this.files)) throw new Error('请从 NAS 曲库选择最多 500 首有效且不重复的曲目。');
+    const updated = { id: old?.id ?? randomUUID(), revision: (old?.revision ?? 0) + 1,
+      name: normalizePlaylistName(name), ids: [...ids] };
+    sources ??= old?.sources ?? [];
+    if (!Array.isArray(sources) || sources.length > MAX_PLAYLIST_ITEMS) throw new Error('请检查同步文件夹。');
+    if (sources.length) {
+      updated.sources = sources.map(source => {
+        if (!source || typeof source.query !== 'string' ||
+            (!this.folderIndex.has(source.folder) && !old?.sources?.some(s => s.folder === source.folder))) {
+          throw new Error('同步文件夹不可用，请刷新曲库后重新选择。');
+        }
+        return { folder:source.folder, query:source.query.trim() };
+      });
+      // Remember unchecked tracks. Unseen additions waiting for space in a full
+      // playlist aren't omissions, so only baseline newly linked folders.
+      const added = updated.sources.filter(s => !old?.sources?.some(prev =>
+        prev.folder === s.folder && prev.query === s.query));
+      const excluded = new Set([...(old?.excluded ?? []), ...(old?.ids ?? [])]);
+      for (const track of this.folderMembers(added)) excluded.add(track);
+      for (const track of ids) excluded.delete(track);
+      updated.excluded = [...excluded];
+    }
+    this.save({ playlists: old ? playlists.map(list => list === old ? updated : list) : [...playlists, updated] });
   }
 
   position(now = Date.now()) {
