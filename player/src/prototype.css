@@ -3567,6 +3567,78 @@ html[data-native] .sheet-content > .ty-sheet-scroll {
   gap: 3px;
 }
 
+/* ---- Personal-first Baidu entries (B / C) ---- */
+.ty-personal-block {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+
+.ty-personal-title {
+  margin: 2px 3px 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #7a63a6;
+}
+
+.ty-personal-card {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  min-width: 0;
+  padding: 14px;
+  border-radius: 20px;
+  border: 1px solid #e7dbfc;
+  background: linear-gradient(180deg, #ffffff 0%, #f8f3ff 100%);
+  box-shadow: 0 12px 24px -20px rgba(94, 55, 176, 0.55);
+  text-align: left;
+  transition: transform 0.18s ease, border-color 0.18s ease, box-shadow 0.18s ease;
+}
+
+.ty-personal-card:hover {
+  transform: translateY(-1px);
+  border-color: #d4bff8;
+  box-shadow: 0 16px 28px -18px rgba(94, 55, 176, 0.55);
+}
+
+.ty-personal-card:active {
+  transform: scale(0.98);
+}
+
+.ty-personal-card:disabled {
+  opacity: 0.62;
+  transform: none;
+}
+
+.ty-personal-icon {
+  flex: 0 0 auto;
+  width: 46px;
+  height: 46px;
+  display: grid;
+  place-items: center;
+  border-radius: 15px;
+}
+
+.ty-personal-b {
+  color: #ffffff;
+  background: linear-gradient(145deg, #a066ff, #8338ec);
+  box-shadow: 0 12px 22px -12px rgba(145, 79, 234, 0.7);
+}
+
+.ty-personal-c {
+  color: #5f63e8;
+  background: linear-gradient(145deg, #eeeeff, #deddff);
+  box-shadow: 0 12px 22px -14px rgba(95, 99, 232, 0.6);
+}
+
+.ty-personal-text {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
 .ty-playlist-card-main strong {
   overflow: hidden;
   color: var(--ty-ink);
@@ -3607,6 +3679,30 @@ html[data-native] .sheet-content > .ty-sheet-scroll {
 
 /* Playlist editor */
 .ty-playlist-editor {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.ty-personal-text strong {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ty-ink);
+}
+
+.ty-personal-text span {
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #9487ad;
+}
+
+.ty-personal-caret {
+  flex: 0 0 auto;
+  color: #b3a3d6;
+}
+
+/* ---- B: on-demand cache panel ---- */
+.ty-bdpan-panel {
   display: flex;
   flex-direction: column;
   gap: 12px;
@@ -3853,4 +3949,58 @@ html[data-native] .sheet-content > .ty-sheet-scroll {
 .sheet-content:has(> .ty-playlist-editor) > .ty-playlist-editor {
   flex: 1 1 auto;
   min-height: 0;
+}
+
+.ty-bdpan-head {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  padding: 2px 2px 0;
+}
+
+.ty-bdpan-title {
+  flex: 1 1 auto;
+  min-width: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 1px;
+}
+
+.ty-bdpan-title strong {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ty-ink);
+}
+
+.ty-bdpan-title span {
+  font-size: 11px;
+  color: #9487ad;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ty-bdpan-panel .ty-soft-block {
+  width: 100%;
+}
+
+/* Setup actions stack at full width and keep a comfortable touch height;
+   the 0 flex-basis otherwise collapses the secondary button in the column. */
+.ty-bdpan-panel .ty-baidu-setup > .ty-primary-block,
+.ty-bdpan-panel .ty-baidu-setup > .ty-soft-block {
+  flex: 0 0 auto;
+  width: 100%;
+  min-height: 46px;
+}
+
+.ty-bdpan-panel .ty-baidu-entry-row:disabled {
+  opacity: 0.55;
+}
+
+/* ---- Collapsed developer authorization ---- */
+.ty-dev-auth-body {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 4px 12px 14px;
 }
