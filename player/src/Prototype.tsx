@@ -7,6 +7,7 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { Capacitor, registerPlugin } from "@capacitor/core";
 import { ackShare, importShare, listImports, removeImport, watchShares, type Item } from "./share/client";
 import { extractShareUrl } from "./share/resolver";
 import type { Pending, Phase } from "./share/contracts";
@@ -29,6 +30,7 @@ import {
   Queue,
   Timer,
   SpeakerHigh,
+  SpeakerSlash,
   X,
   Check,
   Plus,
@@ -116,6 +118,7 @@ import {
 
 /* ---------------------------------- types --------------------------------- */
 const isNativeApp = document.documentElement.hasAttribute("data-native");
+const isIOSApp = isNativeApp && Capacitor.getPlatform() === "ios";
 
 const shareLabels = { douyin: "抖音", xiaohongshu: "小红书", file: "系统分享" };
 const phaseLabels = { resolving: "正在解析作品…", downloading: "正在下载到本机…", saving: "正在保存…" };
@@ -783,6 +786,55 @@ function DiscArt({ track, spinning }: { track: Track; spinning: boolean }) {
       )}
     </div>
   );
+}
+
+const systemVolume = registerPlugin<{
+  show(frame: { x: number; y: number; width: number; height: number; viewport: number }): Promise<void>;
+  hide(): Promise<void>;
+}>("SystemVolume");
+
+function IOSVolumeSlider() {
+  const slot = useRef<HTMLDivElement>(null);
+  const [hint, setHint] = useState("");
+
+  useEffect(() => {
+    const el = slot.current;
+    const sheet = el?.closest(".bottom-sheet");
+    if (!el || !sheet) return;
+    let disposed = false;
+    const position = () => {
+      if (disposed) return;
+      const { x, y, width, height } = el.getBoundingClientRect();
+      const viewport = window.visualViewport;
+      void systemVolume.show({
+        x: x - (viewport?.offsetLeft ?? 0),
+        y: y - (viewport?.offsetTop ?? 0),
+        width, height, viewport: viewport?.width ?? window.innerWidth,
+      }).then(() => setHint(""), (error) => {
+        setHint(error.code === "UNAVAILABLE" ? "请在真机上调节系统音量" : "请用侧边按键调节系统音量");
+      });
+    };
+    const observer = new ResizeObserver(position);
+    // Wait for the sheet's slide-in transform before positioning the UIKit view.
+    void Promise.allSettled(sheet.getAnimations().map((a) => a.finished)).then(() => {
+      if (disposed) return;
+      observer.observe(el);
+      observer.observe(sheet);
+      window.addEventListener("resize", position);
+      window.visualViewport?.addEventListener("resize", position);
+      window.visualViewport?.addEventListener("scroll", position);
+    });
+    return () => {
+      disposed = true;
+      observer.disconnect();
+      window.removeEventListener("resize", position);
+      window.visualViewport?.removeEventListener("resize", position);
+      window.visualViewport?.removeEventListener("scroll", position);
+      void systemVolume.hide().catch(() => {});
+    };
+  }, []);
+
+  return <div ref={slot} className="ty-ios-volume">{hint}</div>;
 }
 
 /* ---------------------------------- app ----------------------------------- */
@@ -1576,7 +1628,7 @@ export default function Prototype() {
     el.src = current.src;
     el.defaultPlaybackRate = rate;
     el.playbackRate = rate;
-    el.volume = volume;
+    if (!isIOSApp) el.volume = volume;
     el.muted = muted;
     el.load();
 
@@ -1614,7 +1666,7 @@ export default function Prototype() {
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    el.volume = volume;
+    if (!isIOSApp) el.volume = volume;
     el.muted = muted;
   }, [volume, muted]);
 
@@ -5820,33 +5872,41 @@ export default function Prototype() {
         open={sheet === "output"}
         onOpenChange={(o) => setSheet(o ? "output" : null)}
         title="音频输出"
-        description="先在系统蓝牙设置中连接耳机或音箱，返回后自动刷新"
+        description={isIOSApp
+          ? (muted ? "听屿已静音。点左侧扬声器恢复声音。" : "播放时，滑块和侧边按键都可调节系统媒体音量。")
+          : "先在系统蓝牙设置中连接耳机或音箱，返回后自动刷新"}
         snap={0.82}
       >
-        <div className="ty-volume-row">
+        <div className={`ty-volume-row${isIOSApp ? " is-system" : ""}`}>
           <button
             type="button"
             className="ty-volume-mute"
             aria-label={muted ? "取消静音" : "静音"}
+            aria-pressed={muted}
             onClick={() => setMuted((m) => !m)}
           >
-            <SpeakerHigh size={22} weight={muted || volume === 0 ? "fill" : "regular"} />
+            {muted ? <SpeakerSlash size={22} weight="fill" /> : <SpeakerHigh size={22} />}
           </button>
-          <input
-            className="ty-volume-range"
-            type="range"
-            min={0}
-            max={1}
-            step={0.01}
-            value={muted ? 0 : volume}
-            aria-label="音量"
-            onChange={(e) => {
-              const v = Number(e.target.value);
-              setVolume(v);
-              if (v > 0) setMuted(false);
-            }}
-          />
-          <span className="ty-volume-value">{muted ? "静音" : `${Math.round(volume * 100)}%`}</span>
+          {isIOSApp ? <IOSVolumeSlider /> : (
+            <>
+              <input
+                className="ty-volume-range"
+                type="range"
+                min={0}
+                max={1}
+                step={0.01}
+                value={muted ? 0 : volume}
+                style={{ "--vol": `${muted ? 0 : volume * 100}%` } as CSSProperties}
+                aria-label="音量"
+                onChange={(e) => {
+                  const v = Number(e.target.value);
+                  setVolume(v);
+                  if (v > 0) setMuted(false);
+                }}
+              />
+              <span className="ty-volume-value">{muted ? "静音" : `${Math.round(volume * 100)}%`}</span>
+            </>
+          )}
         </div>
 
         <div className="ty-output-head">

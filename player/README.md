@@ -63,6 +63,10 @@ apksim android/app/build/outputs/apk/debug/app-debug.apk --instance tingyu-debug
 
 ## iOS
 
+iPhone 安装版在「输出与蓝牙」中使用系统媒体音量。点左侧扬声器只会静音或取消静音听屿，手机的媒体音量保持不变。
+
+音量回归需在真机进行，模拟器和浏览器的 iPhone 视口都无法验证系统音量。播放内置歌曲，打开「输出与蓝牙」，分别拖动滑块、按侧边音量键，确认滑块位置、右侧百分比和声音同步变化。在控制中心调整音量后返回，再检查一次。切歌或重新打开面板时，音量应保持当前系统值。
+
 ```bash
 npm run open:ios               # 打开 ios/App/App.xcodeproj
 ```

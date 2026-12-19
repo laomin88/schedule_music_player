@@ -2426,6 +2426,26 @@ img {
   background: #f8f3ff;
 }
 
+.ty-volume-row.is-system {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+}
+
+.ty-volume-row.is-system .ty-volume-mute[aria-pressed="true"] {
+  color: white;
+  background: var(--ty-purple);
+}
+
+.ty-ios-volume {
+  flex: 1;
+  height: 44px;
+  display: flex;
+  align-items: center;
+  color: var(--ty-muted);
+  font-size: 13px;
+}
+
 .ty-volume-mute {
   flex: 0 0 auto;
   width: 38px;
@@ -2441,12 +2461,12 @@ img {
 .ty-volume-range {
   flex: 1 1 auto;
   min-width: 0;
-  height: 4px;
+  height: 44px;
+  margin: 0;
+  touch-action: pan-y;
   appearance: none;
   -webkit-appearance: none;
-  border-radius: 999px;
-  background: linear-gradient(90deg, var(--ty-purple) 0%, var(--ty-purple) var(--vol, 50%), #e0d3f8 var(--vol, 50%), #e0d3f8 100%);
-  outline: none;
+  background: linear-gradient(90deg, var(--ty-purple) var(--vol), #e0d3f8 var(--vol)) center / 100% 4px no-repeat;
   cursor: pointer;
 }
 

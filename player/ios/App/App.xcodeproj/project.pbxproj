@@ -19,6 +19,7 @@
 		E10100000000000000000001 /* ShareImportPlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10200000000000000000001; };
 		E10100000000000000000002 /* ShareViewController.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10200000000000000000002; };
 		E10100000000000000000003 /* Share.appex in Embed App Extensions */ = {isa = PBXBuildFile; fileRef = E10200000000000000000003; settings = {ATTRIBUTES = (RemoveHeadersOnCopy, ); }; };
+		E10100000000000000000004 /* SystemVolumePlugin.swift in Sources */ = {isa = PBXBuildFile; fileRef = E10200000000000000000006; };
 /* End PBXBuildFile section */
 
 /* Begin PBXFileReference section */
@@ -38,6 +39,7 @@
 		E10200000000000000000003 = {isa = PBXFileReference; explicitFileType = "wrapper.app-extension"; includeInIndex = 0; path = Share.appex; sourceTree = BUILT_PRODUCTS_DIR; };
 		E10200000000000000000004 = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Share.entitlements; sourceTree = "<group>"; };
 		E10200000000000000000005 = {isa = PBXFileReference; lastKnownFileType = text.plist.xml; path = Info.plist; sourceTree = "<group>"; };
+		E10200000000000000000006 = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SystemVolumePlugin.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXContainerItemProxy section */
@@ -95,6 +97,7 @@
 			isa = PBXGroup;
 			children = (
 				E10200000000000000000001 /* ShareImportPlugin.swift */,
+				E10200000000000000000006 /* SystemVolumePlugin.swift */,
 				E10200000000000000000004 /* Share.entitlements */,
 				9582B6822FE993A50072D4E8 /* SceneDelegate.swift */,
 				50379B222058CBB4000EE86E /* capacitor.config.json */,
@@ -211,6 +214,7 @@
 			buildActionMask = 2147483647;
 			files = (
 				E10100000000000000000001 /* ShareImportPlugin.swift in Sources */,
+				E10100000000000000000004 /* SystemVolumePlugin.swift in Sources */,
 				504EC3081FED79650016851F /* AppDelegate.swift in Sources */,
 				9582B6832FE993A70072D4E8 /* SceneDelegate.swift in Sources */,
 			);
