@@ -658,7 +658,7 @@ export default function Prototype() {
 
   const refreshBaiduStatus = useCallback(async (): Promise<BaiduStatus | null> => {
     try {
-      const status = await baiduFetchJson<BaiduStatus>("/api/baidu/status");
+      const status = await baiduRequest<BaiduStatus>("/status");
       applyBaiduStatus(status);
       return status;
     } catch (err) {
@@ -731,7 +731,7 @@ export default function Prototype() {
 
   const disconnectBaidu = useCallback(async () => {
     try {
-      await baiduFetchJson("/api/baidu/logout", { method: "POST" });
+      await baiduRequest("/logout", { method: "POST" });
     } catch {
       // Even if the service is unreachable, clear local baidu state below.
     }
@@ -796,8 +796,8 @@ export default function Prototype() {
         };
       });
       try {
-        const result = await baiduFetchJson<BaiduListResult>(
-          `/api/baidu/list?dir=${encodeURIComponent(dir)}&start=${start}`,
+        const result = await baiduRequest<BaiduListResult>(
+          `/list?dir=${encodeURIComponent(dir)}&start=${start}`,
         );
         if (seq !== baiduReqSeqRef.current) return; // stale response; newer navigation won
         setBaiduNodes((prev) => {
@@ -2242,7 +2242,7 @@ export default function Prototype() {
                         </button>
                       ) : null}
                       <span className="ty-baidu-crumb" title={baiduCurrentPath}>
-                        {baiduCurrentPath || baiduStatus.roots[0] || "网盘"}
+                        {baiduCurrentPath || baiduRoots[0] || "网盘"}
                       </span>
                       <button type="button" className="ty-baidu-refresh-dir" aria-label="刷新目录" onClick={() => baiduCurrentPath && void loadBaiduDir(baiduCurrentPath, 0)}>
                         <ArrowCounterClockwise size={15} weight="bold" />
@@ -2638,7 +2638,7 @@ export default function Prototype() {
                 type="button"
                 className="ty-ble-retry"
                 onClick={() => void retryBleConnection()}
-                disabled={bleStatus === "connecting" || !bleDeviceRef.current}
+                disabled={!bleDeviceRef.current}
               >
                 <ArrowCounterClockwise size={14} weight="bold" /> 重试
               </button>
