@@ -2,7 +2,7 @@ import { expect, test, type Locator, type Page } from "@playwright/test";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { isPersistablePlaylistUrl, toPersistedTrack } from "../src/playlists";
-import { SCHEDULE_STORE_KEY, type PlaySchedule } from "../src/schedule";
+import { SCHEDULE_STORE_KEY, localDateKey, type PlaySchedule } from "../src/schedule";
 
 /**
  * 自定义歌单的浏览器验收（统一主键 `ty-playlists-v1`）。
@@ -23,9 +23,6 @@ const STORAGE_KEY = "ty-playlists-v1";
 const LEGACY_STORAGE_KEY = "tingyu.playlists.v1";
 
 const MEDIA = "video.ty-shared-media";
-
-const START = new Date(2026, 9, 2, 8, 0, 0); // 2026-10-02 08:00，本地时区
-const EARLY = new Date(2026, 9, 2, 7, 0, 0).getTime();
 
 /* --------------------------------- 助手 ---------------------------------- */
 
@@ -619,6 +616,14 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
 }) => {
   test.setTimeout(120_000);
 
+  // 迁移与刷新必须走真实时钟，否则提前注入的固定时间会让 Motion 退场
+  // 卡在屏外。目标时间取本地当前时间 10 分钟后并清掉秒与毫秒，
+  // 定时任务按目标的本地小时与分钟触发。
+  const startedAt = Date.now();
+  const target = new Date(startedAt + 10 * 60_000);
+  target.setSeconds(0, 0);
+  const EARLY = startedAt - 60_000;
+
   const mainStore = {
     version: 1,
     playlists: [
@@ -637,8 +642,8 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   };
   const schedule: PlaySchedule = {
     id: "plan-main-playlist",
-    hour: 8,
-    minute: 1,
+    hour: target.getHours(),
+    minute: target.getMinutes(),
     repeat: "daily",
     action: "play-playlist",
     target: { kind: "playlist", playlistId: "pl-main", playlistName: "主线歌单" },
@@ -701,7 +706,6 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   );
 
   const page = await context.newPage();
-  await page.clock.setFixedTime(START);
   await page.goto("/");
   await expect(page.getByTestId("track-title")).toHaveText("晚风现场");
 
@@ -768,17 +772,19 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   // 刷新后旧数据不再重复导入：仍精确保持主线 + 两张旧歌单（改名后共 3 张）。
   await page.reload();
   const reloaded = await openPlaylists(page);
+  await expect(page.getByTestId("bottom-sheet")).toHaveCount(1);
   await expect(reloaded.getByRole("button", { name: "打开歌单 主线歌单" })).toBeVisible();
   await expect(reloaded.getByRole("button", { name: "打开歌单 夜行改名" })).toBeVisible();
   await expect(reloaded.getByRole("button", { name: "打开歌单 旧版同名" })).toBeVisible();
   await expect(reloaded.getByRole("button", { name: "打开歌单 夜行歌单" })).toHaveCount(0);
   await expect(reloaded.getByRole("button", { name: /^打开歌单/ })).toHaveCount(3);
   expect(await readPlaylistStore(page)).toEqual(stored);
-  await dismissSheets(page);
+  await page.keyboard.press("Escape");
+  await expect(page.getByTestId("bottom-sheet")).toHaveCount(0);
 
   // 定时任务仍绑定原主线歌单 ID，按主线歌单顺序开始播放。
   await primeGesture(page);
-  await page.clock.setFixedTime(new Date(2026, 9, 2, 8, 1, 5));
+  await page.clock.setFixedTime(new Date(target.getTime() + 5000));
   await page.evaluate(() => document.dispatchEvent(new Event("visibilitychange")));
   await expect(page.getByTestId("track-title")).toContainText("潮汐");
   await expect
@@ -795,7 +801,7 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
     SCHEDULE_STORE_KEY,
   );
   expect(scheduleRaw.schedules?.[0]?.target.playlistId).toBe("pl-main");
-  expect(scheduleRaw.fired?.["plan-main-playlist"]).toBe("2026-10-02");
+  expect(scheduleRaw.fired?.["plan-main-playlist"]).toBe(localDateKey(target));
 });
 
 test("直链持久化过滤 query、userinfo、签名片段，并在原生环境只接受 HTTPS", () => {
