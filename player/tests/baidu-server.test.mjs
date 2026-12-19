@@ -46,7 +46,7 @@ function createClient(port) {
     }
     const text = res.body.toString("utf8");
     return {
-      status: res.statusCode,
+      status: res.status,
       headers: res.headers,
       body: res.body,
       text,
@@ -81,9 +81,12 @@ async function startHarness(options = {}) {
   });
   const port = server.address().port;
   const client = createClient(port);
+  const clientB = createClient(port);
   return {
     upstream,
     client,
+    clientA: client,
+    clientB,
     port,
     close: () => new Promise((resolve) => server.close(resolve)),
   };
@@ -151,6 +154,10 @@ function createMockUpstream() {
     files: new Map(),
     // 需要先 302 到 CDN 的 fsid 集合
     redirectIds: new Set(),
+    // 302 到不可信外域的 fsid 集合
+    evilRedirectIds: new Set(),
+    // dlink 直链首次返回 403（模拟过期签名）的 fsid 集合
+    dlinkFailOnceIds: new Set(),
   };
 
   mock.addFile = ({ fsid, path: p, data = Buffer.from("ID3fake-audio-bytes"), contentType = "audio/mpeg" }) => {
@@ -162,12 +169,14 @@ function createMockUpstream() {
   };
 
   mock.fetchImpl = async (input, init = {}) => {
-    const rawUrl = typeof input === "string" ? input : input.url;
+    const rawUrl =
+      typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
     const u = new URL(rawUrl);
     const headers = new Headers(init.headers || (typeof input !== "string" ? input.headers : undefined));
     const record = {
       method: init.method || "GET",
       url: rawUrl,
+      hostname: u.hostname,
       pathname: u.pathname,
       query: Object.fromEntries(u.searchParams.entries()),
       headers: Object.fromEntries(headers),
@@ -203,8 +212,6 @@ function createMockUpstream() {
     // 4) dlink 下载（强制 pan.baidu.com UA 与 access_token）
     if (u.hostname === "d.pcs.baidu.com" && u.pathname.startsWith("/file/")) {
       const id = decodeURIComponent(u.pathname.split("/").pop());
-      const file = mock.files.get(id);
-      if (!file) return jsonResponse({ errno: -9, errmsg: "文件不存在" }, { status: 404 });
       if (headers.get("user-agent") !== "pan.baidu.com") {
         return jsonResponse({ errno: -6, errmsg: "UA 不合法" }, { status: 403 });
       }
@@ -214,14 +221,20 @@ function createMockUpstream() {
       if (mock.redirectIds.has(id)) {
         const target = mock.evilRedirectIds.has(id)
           ? "https://evil.example.com/steal?from=dlink"
-          : `https://cdn.example.test/media/${id}?sig=cdn-signature`;
+          : `https://cdn.baidupcs.com/media/${id}?sig=cdn-signature`;
         return new Response(null, { status: 302, headers: { location: target } });
       }
+      if (mock.dlinkFailOnceIds.has(id)) {
+        mock.dlinkFailOnceIds.delete(id);
+        return jsonResponse({ errno: -6, errmsg: "dlink 已过期" }, { status: 403 });
+      }
+      const file = mock.files.get(id);
+      if (!file) return jsonResponse({ errno: -9, errmsg: "文件不存在" }, { status: 404 });
       return serveRange(file.data, headers, file.contentType);
     }
 
-    // 5) CDN 重定向落点（不得携带 access_token）
-    if (u.hostname === "cdn.example.test") {
+    // 5) 可信百度 CDN 重定向落点（不得携带 access_token）
+    if (u.hostname === "cdn.baidupcs.com") {
       const id = u.pathname.split("/").pop();
       const file = mock.files.get(id);
       if (!file) return new Response("not found", { status: 404 });
@@ -316,7 +329,7 @@ test("未配置凭证时 status 报告 configured:false，登录给出中文错�
     assert.ok([400, 503].includes(login.status), `login 未配置应报错，实际 ${login.status}`);
     assert.match(login.text, HAN);
 
-    const list = await client.get("/api/baidu/list?dir=/音乐");
+    const list = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐"));
     assert.equal(list.status, 401);
     assert.match(list.json().error, HAN);
   });
@@ -354,6 +367,8 @@ test("OAuth 用户拒绝：回调展示安全中文失败页且不建立会话",
     assert.ok(!/access_denied/.test(cb.text) || /拒绝|失败|取消/.test(cb.text), "不应直接暴露原始错误码为唯一内容");
     assert.equal(upstream.calls.filter((c) => c.pathname === "/xpan/oauth/get").length, 0);
 
+    const statusWithError = await client.get("/api/baidu/status");
+    assert.match(statusWithError.json().error || "", HAN, "拒绝原因应可经 status.error 取一次");
     const status = await client.get("/api/baidu/status");
     assert.deepEqual(status.json(), { configured: true, connected: false, roots: [] });
   });
@@ -430,8 +445,10 @@ test("授权成功后 status 返回 connected/roots/sessionId，且 sessionId �
 test("不同客户端会话相互隔离：A 的 cookie 不能访问 B 的媒体", async () => {
   await withHarness({}, async ({ clientA, clientB, upstream }) => {
     upstream.addFile({ fsid: 2001, path: "/音乐/晴天.mp3" });
+    upstream.lists.set("/音乐", standardListEntries());
     const a = await connectSession(clientA, upstream);
     await connectSession(clientB, upstream);
+    await clientA.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐"));
     const idA = a.statusJson.sessionId;
     const idB = (await clientB.get("/api/baidu/status")).json().sessionId;
     assert.notEqual(idA, idB);
@@ -468,7 +485,7 @@ test("list 只返回文件夹与音视频，字段符合契约，隐藏非媒体
   await withHarness({}, async ({ client, upstream }) => {
     upstream.lists.set("/音乐", standardListEntries());
     await connectSession(client, upstream);
-    const res = await client.get("/api/baidu/list?dir=/音乐&start=0");
+    const res = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐") + "&start=0");
     assert.equal(res.status, 200, res.text);
     const data = res.json();
     assert.equal(data.nextStart, null);
@@ -504,30 +521,30 @@ test("分页按上游未过滤数量计算 nextStart，上游 limit 固定 100",
     upstream.lists.set("/音乐", entries);
     await connectSession(client, upstream);
 
-    const p1 = await client.get("/api/baidu/list?dir=/音乐&start=0");
+    const p1 = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐") + "&start=0");
     assert.equal(p1.status, 200);
     const j1 = p1.json();
     assert.equal(j1.items.length, 100); // 上游第一页 100 条全部是 mp3
     assert.equal(j1.nextStart, 100, "nextStart 必须按上游未过滤偏移计算");
 
-    const listCalls = upstream.calls.filter((c) => c.pathname === "/rest/2.0/xpan/file");
-    assert.equal(listCalls[0].query.limit, "100");
-    assert.equal(listCalls[0].query.start, "0");
-
-    const p2 = await client.get("/api/baidu/list?dir=/音乐&start=100");
+    const p2 = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐") + "&start=100");
     const j2 = p2.json();
     // 上游 start=100 起 100 条：50 mp3 + 50 txt，过滤后剩 50
     assert.equal(j2.items.length, 50);
     assert.equal(j2.nextStart, 200);
 
-    const p3 = await client.get("/api/baidu/list?dir=/音乐&start=200");
+    const p3 = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐") + "&start=200");
     const j3 = p3.json();
     // 上游 200..209：10 个 txt，过滤后为空，但仍应报告 nextStart=null（已到末尾）
     assert.equal(j3.items.length, 0);
     assert.equal(j3.nextStart, null);
 
-    // 第二页请求确实带着 start=100&limit=100 到上游
+    // 上游请求确实带着固定 limit=100 与各页 start
+    const listCalls = upstream.calls.filter((c) => c.pathname === "/rest/2.0/xpan/file");
+    assert.equal(listCalls[0].query.limit, "100");
+    assert.equal(listCalls[0].query.start, "0");
     assert.equal(listCalls[1].query.start, "100");
+    assert.equal(listCalls[2].query.start, "200");
   });
 });
 
@@ -540,7 +557,7 @@ test("超大 fs_id 以十进制字符串保真，不经过 Number 精度损失",
     upstream.addFile({ fsid: BIG_FSID, path: "/音乐/超大.mp4", data: Buffer.from("big"), contentType: "video/mp4" });
     await connectSession(client, upstream);
 
-    const list = await client.get("/api/baidu/list?dir=/音乐");
+    const list = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐"));
     const item = list.json().items[0];
     assert.equal(item.id, BIG_FSID);
     assert.notEqual(Number(item.id), Number(item.id) === 0 ? 0 : item.id); // 仅占位确保可转字符串
@@ -562,10 +579,10 @@ test("list 严格限制在 authorized_paths 内，拒绝前缀伪装与路径穿
     upstream.lists.set("/视频", []);
     await connectSession(client, upstream);
 
-    const allowed = await client.get("/api/baidu/list?dir=/视频");
+    const allowed = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/视频"));
     assert.equal(allowed.status, 200);
 
-    const sub = await client.get("/api/baidu/list?dir=/音乐/演唱会");
+    const sub = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐/演唱会"));
     assert.equal(sub.status, 200);
     assert.equal(upstream.calls.at(-1).query.dir, "/音乐/演唱会");
 
@@ -576,7 +593,7 @@ test("list 严格限制在 authorized_paths 内，拒绝前缀伪装与路径穿
     }
 
     // 合法的规范化穿越应落在授权根内并放行
-    const norm = await client.get("/api/baidu/list?dir=/音乐/../视频");
+    const norm = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐/../视频"));
     assert.equal(norm.status, 200);
     assert.equal(upstream.calls.at(-1).query.dir, "/视频");
   });
@@ -584,7 +601,7 @@ test("list 严格限制在 authorized_paths 内，拒绝前缀伪装与路径穿
 
 test("未连接时 list 一律 401 中文", async () => {
   await withHarness({}, async ({ client }) => {
-    const res = await client.get("/api/baidu/list?dir=/音乐");
+    const res = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐"));
     assert.equal(res.status, 401);
     assert.match(res.json().error, HAN);
   });
@@ -597,7 +614,7 @@ async function connectedWithMedia(h) {
   h.upstream.addFile({ fsid: 3001, path: "/音乐/现场.mp4", data: Buffer.from("VIDEO-PAYLOAD"), contentType: "video/mp4" });
   h.upstream.lists.set("/音乐", standardListEntries());
   const s = await connectSession(h.client, h.upstream);
-  await h.client.get("/api/baidu/list?dir=/音乐");
+  await h.client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐"));
   return s.statusJson.sessionId;
 }
 
@@ -645,7 +662,7 @@ test("Range 请求返回 206 与正确分片，非法范围返回 416", async ()
 
     const part = await h.client.get(url, { headers: { Range: "bytes=0-9" } });
     assert.equal(part.status, 206);
-    assert.equal(part.body.toString(), "AUDIO-PAYLO");
+    assert.equal(part.body.toString(), "AUDIO-PAYL");
     assert.equal(part.headers["content-range"], `bytes 0-9/${Buffer.byteLength("AUDIO-PAYLOAD-0123456789")}`);
     assert.equal(Number(part.headers["content-length"]), 10);
 
@@ -672,46 +689,29 @@ test("dlink 302 跳转被代理跟随为流式响应，access_token 不泄露给
     assert.equal(res.status, 200, res.text);
     assert.equal(res.text, "VIDEO-PAYLOAD");
 
-    const cdnCall = h.upstream.calls.find((c) => c.hostname === "cdn.example.test");
+    const cdnCall = h.upstream.calls.find((c) => c.hostname === "cdn.baidupcs.com");
     assert.ok(cdnCall, "应跟随到 CDN");
     assert.equal(cdnCall.query.access_token, undefined, "重定向目标不得携带 access_token");
   });
 });
 
-test("重定向到外部主机时不得把 access_token 带过去，且不向浏览器透出上游 302", async () => {
+test("重定向到外部主机时不得跟随，且不向浏览器透出上游 302", async () => {
   await withHarness({}, async (h) => {
-    h.upstream.metas.set("2001", {
-      fs_id: new RawNumber("2001"),
-      path: "/音乐/晴天.mp3",
-      dlink: "https://d.pcs.baidu.com/file/2001?fid=2001&sign=x",
-    });
-    // 覆盖文件的 dlink 行为：让其跳转到外域
     h.upstream.redirectIds.add("2001");
-    h.upstream.files.get("2001").evilRedirect = true;
+    h.upstream.evilRedirectIds.add("2001");
     const sid = await connectedWithMedia(h);
 
-    // 让 mock 对 2001 返回外域 Location（通过自定义 fetch 包装）
-    const orig = h.upstream.fetchImpl;
-    h.upstream.fetchImpl = async (input, init) => {
-      const u = new URL(typeof input === "string" ? input : input.url);
-      if (u.hostname === "d.pcs.baidu.com" && u.pathname.includes("2001")) {
-        h.upstream.calls.push({ method: "GET", url: u.toString(), pathname: u.pathname, query: Object.fromEntries(u.searchParams), headers: {} });
-        return new Response(null, { status: 302, headers: { location: "https://evil.example.com/steal" } });
-      }
-      return orig(input, init);
-    };
-    // 外域 mock 记录
     const res = await h.client.get(`/api/baidu/media/${sid}/2001`);
     assert.notEqual(res.status, 302, "不应把上游重定向直接透传给浏览器");
-    const evilCall = h.upstream.calls.find((c) => c.hostname === "evil.example.com");
-    if (evilCall) {
-      assert.equal(evilCall.query.access_token, undefined);
-      assert.equal(evilCall.headers.authorization, undefined);
-    }
-    assert.ok([200, 403, 502, 504].includes(res.status));
+    assert.ok([403, 502, 504].includes(res.status), `应拒绝外域跳转，实际 ${res.status}`);
+    assert.match(res.json().error, HAN);
+    assert.equal(
+      h.upstream.calls.some((c) => c.hostname === "evil.example.com"),
+      false,
+      "代理在跟随前就必须拒绝不可信外域，不得发起请求",
+    );
   });
 });
-
 test("sessionId 与 cookie 会话不匹配时拒绝媒体访问", async () => {
   await withHarness({}, async (h) => {
     const sidA = await connectedWithMedia(h);
@@ -721,5 +721,192 @@ test("sessionId 与 cookie 会话不匹配时拒绝媒体访问", async () => {
     // 正确 sid 可访问
     const ok = await h.client.get(`/api/baidu/media/${sidA}/2001`);
     assert.equal(ok.status, 200);
+  });
+});
+
+
+/* ================= 7. 契约补充：登出失效 / 错浏览器回调 / 过期重授权 / dlink 重取 / Origin ================= */
+
+test("logout 后会话立即不可用：status/list/media 全部拒绝", async () => {
+  await withHarness({}, async (h) => {
+    const sid = await connectedWithMedia(h);
+    const logout = await h.client.post("/api/baidu/logout", { headers: { Origin: ORIGIN } });
+    assert.equal(logout.status, 204);
+    const st = await h.client.get("/api/baidu/status");
+    assert.equal(st.json().connected, false);
+    assert.equal(st.json().sessionId, undefined);
+
+    const list = await h.client.get(
+      "/api/baidu/list?dir=" + encodeURIComponent("/音乐"),
+    );
+    assert.equal(list.status, 401);
+    const media = await h.client.get(`/api/baidu/media/${sid}/2001`);
+    assert.equal(media.status, 401);
+  });
+});
+
+test("回调 state 与发起浏览器的 flow cookie 绑定：其他浏览器持 state 被拒绝", async () => {
+  await withHarness({}, async ({ clientA, clientB }) => {
+    const a = await beginLogin(clientA);
+    await beginLogin(clientB); // B 有自己的 flow cookie
+    const cb = await finishCallback(clientB, { state: a.state, code: "c1" });
+    assert.equal(cb.status, 400);
+    assert.match(cb.text, HAN);
+    const statusB = await clientB.get("/api/baidu/status");
+    assert.equal(statusB.json().connected, false);
+  });
+});
+
+test("目录令牌过期 errno 110/111/-6 均返回 401 并真正销毁会话，重新授权后恢复", async () => {
+  for (const code of [-6, 110, 111]) {
+    await withHarness({}, async ({ client, upstream }) => {
+      upstream.listError = { errno: code, errmsg: "token expired" };
+      await connectSession(client, upstream);
+
+      const expired = await client.get(
+        "/api/baidu/list?dir=" + encodeURIComponent("/音乐"),
+      );
+      assert.equal(expired.status, 401, `errno=${code} 应映射 401`);
+      assert.match(expired.json().error, HAN);
+      const st = await client.get("/api/baidu/status");
+      assert.equal(st.json().connected, false, `errno=${code} 必须销毁服务端会话`);
+
+      upstream.listError = null;
+      upstream.lists.set("/音乐", standardListEntries());
+      await connectSession(client, upstream);
+      const again = await client.get(
+        "/api/baidu/list?dir=" + encodeURIComponent("/音乐"),
+      );
+      assert.equal(again.status, 200, again.text);
+      assert.equal(again.json().items.length, 4);
+    });
+  }
+});
+
+test("filemetas 返回 error_code 111/-6 时媒体 401 且会话真正销毁", async () => {
+  await withHarness({}, async (h) => {
+    const sid = await connectedWithMedia(h);
+    h.upstream.metaError = { error_code: 111, error_msg: "access token expired" };
+    const res = await h.client.get(`/api/baidu/media/${sid}/2001`);
+    assert.equal(res.status, 401);
+    assert.match(res.json().error, HAN);
+    const st = await h.client.get("/api/baidu/status");
+    assert.equal(st.json().connected, false);
+  });
+});
+
+test("dlink 直链首次 403 时重新获取 filemetas/dlink 并重试成功", async () => {
+  await withHarness({}, async (h) => {
+    const sid = await connectedWithMedia(h);
+    h.upstream.dlinkFailOnceIds.add("2001");
+    const res = await h.client.get(`/api/baidu/media/${sid}/2001`);
+    assert.equal(res.status, 200, res.text);
+    assert.equal(res.text, "AUDIO-PAYLOAD-0123456789");
+    const metas = h.upstream.calls.filter(
+      (c) => c.pathname === "/rest/2.0/xpan/multimedia",
+    );
+    assert.ok(metas.length >= 2, "应重新请求 filemetas 换取新 dlink");
+    const downloads = h.upstream.calls.filter((c) => c.hostname === "d.pcs.baidu.com");
+    assert.ok(downloads.length >= 2, "应重新请求 dlink 下载地址");
+  });
+});
+
+test("Origin 白名单：开发页 5181 与同源 8787 放行，其余来源（含 5173）拒绝", async () => {
+  await withHarness({}, async ({ client }) => {
+    const dev = await client.get("/api/baidu/status", {
+      headers: { Origin: "http://127.0.0.1:5181" },
+    });
+    assert.equal(dev.status, 200);
+    const same = await client.get("/api/baidu/status", {
+      headers: { Origin: ORIGIN },
+    });
+    assert.equal(same.status, 200);
+    for (const bad of [
+      "http://127.0.0.1:5173",
+      "http://localhost:5181",
+      "http://evil.example",
+    ]) {
+      const res = await client.get("/api/baidu/status", { headers: { Origin: bad } });
+      assert.equal(res.status, 403, `Origin ${bad} 应被拒绝`);
+    }
+  });
+});
+
+test("合法中文/空格/百分号文件夹与文件可列出并播放，普通百分号不被误杀", async () => {
+  await withHarness({}, async (h) => {
+    const dir = "/音乐/流行 精选";
+    const filePath = `${dir}/100%喜欢.mp3`;
+    const payload = Buffer.from("PERCENT-SPACE-PAYLOAD");
+    h.upstream.lists.set(dir, [
+      { fs_id: 2002, path: filePath, server_filename: "100%喜欢.mp3", isdir: 0, size: payload.length },
+    ]);
+    h.upstream.addFile({ fsid: 2002, path: filePath, data: payload, contentType: "audio/mpeg" });
+    const sid = await connectedWithMedia(h);
+
+    const list = await h.client.get("/api/baidu/list?dir=" + encodeURIComponent(dir));
+    assert.equal(list.status, 200, list.text);
+    const item = list.json().items[0];
+    assert.equal(item.path, filePath);
+    assert.equal(item.name, "100%喜欢.mp3");
+    assert.equal(item.id, "2002");
+
+    const media = await h.client.get(`/api/baidu/media/${sid}/2002`);
+    assert.equal(media.status, 200, media.text);
+    assert.equal(media.text, "PERCENT-SPACE-PAYLOAD");
+    assert.equal(media.headers["content-type"], "audio/mpeg");
+  });
+});
+
+test("编码的分隔符/空字节/点段穿越与相对 dir 一律拒绝，合法编码的普通字符放行", async () => {
+  await withHarness({}, async ({ client }) => {
+    await connectSession(client, null);
+    for (const evil of [
+      "/音乐/%2fetc",
+      "/音乐/%5cetc",
+      "/音乐/%00",
+      "/音乐/%2e%2e/etc",
+      "/音乐/..%2f..%2fetc",
+      "/%2e%2e/%2e%2e/etc",
+    ]) {
+      const res = await client.get("/api/baidu/list?dir=" + encodeURIComponent(evil));
+      assert.ok([400, 403].includes(res.status), `编码穿越 ${evil} 应拒绝，实际 ${res.status}`);
+      assert.match(res.json().error, HAN);
+    }
+    const relative = await client.get("/api/baidu/list?dir=" + encodeURIComponent("音乐"));
+    assert.equal(relative.status, 400);
+
+    // 正常百分号文本（非转义）与空格仍可访问授权根内目录。
+    const ok = await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐/100% 精选"));
+    assert.equal(ok.status, 200, ok.text);
+  });
+});
+
+test("带凭证的 token/list/filemetas 请求显式 redirect:error，不自动跟随", async () => {
+  const mock = createMockUpstream();
+  const seen = [];
+  const origFetch = mock.fetchImpl;
+  mock.fetchImpl = async (input, init = {}) => {
+    const u = new URL(typeof input === "string" ? input : input instanceof URL ? input.href : input.url);
+    if (
+      u.pathname === "/xpan/oauth/get" ||
+      u.pathname === "/rest/2.0/xpan/file" ||
+      u.pathname === "/rest/2.0/xpan/multimedia"
+    ) {
+      seen.push({ pathname: u.pathname, redirect: init.redirect });
+    }
+    return origFetch(input, init);
+  };
+  await withHarness({ mock }, async ({ client, upstream }) => {
+    upstream.addFile({ fsid: 2001, path: "/音乐/晴天.mp3" });
+    upstream.lists.set("/音乐", standardListEntries());
+    const connected = await connectSession(client, upstream);
+    const sid = connected.statusJson.sessionId;
+    await client.get("/api/baidu/list?dir=" + encodeURIComponent("/音乐"));
+    await client.get(`/api/baidu/media/${sid}/2001`);
+
+    assert.ok(seen.length >= 3, `应覆盖 token/list/meta，实际 ${seen.length}`);
+    for (const call of seen) {
+      assert.equal(call.redirect, "error", `${call.pathname} 必须禁止自动重定向`);
+    }
   });
 });

@@ -2348,3 +2348,594 @@ img {
   line-height: 1.6;
   color: #9a8db5;
 }
+
+/* ============================================================
+   Baidu netdisk panel — 听屿 purple
+   ============================================================ */
+.ty-baidu-panel {
+  gap: 12px;
+  padding-bottom: 6px;
+}
+
+.ty-baidu-panel code {
+  display: inline-block;
+  white-space: nowrap;
+  word-break: normal;
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 11px;
+  color: #5a2aa8;
+  background: #f1e9ff;
+  border-radius: 6px;
+  padding: 1px 5px;
+}
+
+.ty-baidu-panel .ty-code-block {
+  display: block;
+  margin: 7px 0 2px;
+  padding: 8px 10px;
+  border-radius: 11px;
+  background: #efe6ff;
+  color: #5a2aa8;
+  font-size: 11.5px !important;
+  line-height: 1.5;
+  white-space: normal;
+  word-break: break-all;
+}
+
+.ty-baidu-alert,
+.ty-baidu-status-error {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  padding: 11px 13px;
+  border-radius: 15px;
+  border: 1px solid #f6d2de;
+  background: #fff1f5;
+  color: #c2386b;
+  font-size: 12px;
+  line-height: 1.55;
+}
+
+.ty-baidu-alert svg,
+.ty-baidu-status-error svg {
+  flex: 0 0 auto;
+  margin-top: 1px;
+}
+
+.ty-baidu-status-error {
+  border-color: #f3e0c2;
+  background: #fff7ea;
+  color: #9a6414;
+}
+
+/* ---- Checking / setup cards ---- */
+.ty-baidu-checking {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 28px 16px;
+  border-radius: 20px;
+  border: 1px solid #e7dbfc;
+  background: linear-gradient(180deg, #ffffff, #f8f3ff);
+  color: #8a73b8;
+  font-size: 13px;
+  font-weight: 600;
+}
+
+.ty-baidu-setup {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: 9px;
+  padding: 20px 16px 16px;
+  border-radius: 22px;
+  border: 1px solid #e7dbfc;
+  background: linear-gradient(180deg, #ffffff 0%, #f8f3ff 100%);
+  box-shadow: 0 14px 28px -22px rgba(94, 55, 176, 0.55);
+}
+
+.ty-baidu-setup-icon {
+  align-self: center;
+  width: 54px;
+  height: 54px;
+  display: grid;
+  place-items: center;
+  border-radius: 18px;
+  color: #5f63e8;
+  background: linear-gradient(145deg, #eeeeff, #deddff);
+  box-shadow: 0 12px 22px -12px rgba(95, 99, 232, 0.65);
+}
+
+.ty-baidu-setup strong {
+  text-align: center;
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--ty-ink);
+}
+
+.ty-baidu-setup p {
+  margin: 0;
+  font-size: 12px;
+  line-height: 1.7;
+  color: #8577a3;
+}
+
+.ty-baidu-setup .ty-add-hint {
+  padding: 0 2px;
+}
+
+.ty-baidu-retry {
+  flex: none;
+  width: 100%;
+  min-height: 42px;
+  margin-top: 2px;
+}
+
+/* ---- Connect card ---- */
+.ty-baidu-connect-card {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  padding: 16px;
+  border-radius: 22px;
+  border: 1px solid #e7dbfc;
+  background: linear-gradient(180deg, #ffffff 0%, #f7f1ff 100%);
+  box-shadow: 0 14px 28px -22px rgba(94, 55, 176, 0.55);
+}
+
+.ty-baidu-connect-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+  min-width: 0;
+}
+
+.ty-baidu-connect-head .ty-source-icon {
+  flex: 0 0 auto;
+  width: 44px;
+  height: 44px;
+  margin: 0;
+}
+
+.ty-baidu-connect-head > div {
+  min-width: 0;
+}
+
+.ty-baidu-connect-head strong {
+  font-size: 14.5px;
+  font-weight: 700;
+  color: var(--ty-ink);
+}
+
+.ty-baidu-connect-head p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #9487ad;
+}
+
+.ty-baidu-waiting {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  flex-wrap: wrap;
+  padding: 11px 12px;
+  border-radius: 14px;
+  background: #f1e9ff;
+  color: #6b4a9e;
+  font-size: 12px;
+  line-height: 1.5;
+}
+
+.ty-baidu-waiting > svg {
+  flex: 0 0 auto;
+}
+
+.ty-baidu-waiting span {
+  flex: 1 1 150px;
+  min-width: 0;
+}
+
+.ty-text-btn {
+  flex: 0 0 auto;
+  padding: 5px 10px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #d9c8fa;
+  color: #6d3bd1;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.ty-text-btn:active {
+  transform: scale(0.96);
+}
+
+.ty-baidu-status-refresh {
+  align-self: center;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  color: #8a73b8;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.ty-baidu-status-refresh:active {
+  background: #f1e9ff;
+}
+
+/* ---- Collapsible built-in samples ---- */
+.ty-baidu-samples {
+  border-radius: 19px;
+  border: 1px solid #e6d9fc;
+  background: #fdfbff;
+  overflow: hidden;
+}
+
+.ty-baidu-samples > summary {
+  list-style: none;
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 13px 14px;
+  cursor: pointer;
+  background: linear-gradient(135deg, #f1e9ff, #f8f3ff);
+}
+
+.ty-baidu-samples > summary::-webkit-details-marker {
+  display: none;
+}
+
+.ty-baidu-samples > summary:focus-visible {
+  outline: 2px solid rgba(145, 79, 234, 0.55);
+  outline-offset: -2px;
+}
+
+.ty-demo-summary-text {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ty-demo-summary-text strong {
+  display: block;
+  font-size: 13.5px;
+  font-weight: 700;
+  color: #54308f;
+}
+
+.ty-demo-summary-text p {
+  margin: 3px 0 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #8a7aa8;
+}
+
+.ty-demo-chevron {
+  flex: 0 0 auto;
+  margin-top: 3px;
+  color: #9a8db5;
+  transition: transform 0.22s ease;
+}
+
+.ty-baidu-samples[open] .ty-demo-chevron {
+  transform: rotate(90deg);
+}
+
+.ty-baidu-samples .ty-sample-list {
+  margin: 0;
+  padding: 8px 10px 10px;
+}
+
+.ty-baidu-samples .ty-sample-row {
+  background: #faf7ff;
+}
+
+/* ---- Connected state bar ---- */
+.ty-baidu-connected-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  border-radius: 16px;
+  border: 1px solid #dfe9ff;
+  background: linear-gradient(135deg, #f1f3ff, #f7f3ff);
+}
+
+.ty-baidu-connected-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 700;
+  color: #54308f;
+}
+
+.ty-baidu-connected-state span {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.ty-baidu-connected-state svg {
+  flex: 0 0 auto;
+  color: #1fa97a;
+}
+
+.ty-baidu-logout {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 7px 12px;
+  border-radius: 999px;
+  background: #ffffff;
+  border: 1px solid #e0d2fa;
+  color: #7a45d6;
+  font-size: 11.5px;
+  font-weight: 650;
+}
+
+.ty-baidu-logout:active {
+  transform: scale(0.96);
+}
+
+/* ---- Root picker ---- */
+.ty-baidu-roots {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ty-baidu-section-title {
+  margin: 2px 3px 0;
+  font-size: 12px;
+  font-weight: 700;
+  color: #7a63a6;
+}
+
+.ty-baidu-roots .ty-folder-row {
+  width: 100%;
+  padding: 12px 13px;
+  border-radius: 16px;
+  border: 1px solid #ece3fc;
+  background: #faf7ff;
+}
+
+.ty-baidu-roots .ty-folder-row:hover {
+  background: #f3ecff;
+}
+
+.ty-folder-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ty-ink);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- Breadcrumb ---- */
+.ty-baidu-breadcrumb {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 2px 2px 0;
+  min-width: 0;
+}
+
+.ty-baidu-back,
+.ty-baidu-refresh-dir {
+  flex: 0 0 auto;
+  width: 34px;
+  height: 34px;
+  display: grid;
+  place-items: center;
+  border-radius: 12px;
+  background: #f0e8ff;
+  color: #6d3bd1;
+  transition: background-color 0.18s ease, transform 0.16s ease;
+}
+
+.ty-baidu-back:hover,
+.ty-baidu-refresh-dir:hover {
+  background: #e6d9ff;
+}
+
+.ty-baidu-back:active,
+.ty-baidu-refresh-dir:active {
+  transform: scale(0.93);
+}
+
+.ty-baidu-crumb {
+  flex: 1 1 auto;
+  min-width: 0;
+  font-size: 13px;
+  font-weight: 650;
+  color: #5a2aa8;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+/* ---- Scrollable file list ---- */
+.ty-baidu-list-shell {
+  position: relative;
+  height: clamp(258px, 44vh, 420px);
+  min-height: 240px;
+  border-radius: 20px;
+  border: 1px solid #ece3fc;
+  background: #fdfbff;
+  overflow: hidden;
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.9), 0 14px 28px -24px rgba(94, 55, 176, 0.55);
+}
+
+.ty-baidu-entry-list {
+  list-style: none;
+  margin: 0;
+  padding: 6px;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ty-baidu-entry-row {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 9px;
+  border-radius: 15px;
+  text-align: left;
+  transition: background-color 0.16s ease;
+}
+
+.ty-baidu-entry-row:hover {
+  background: #f4edff;
+}
+
+.ty-baidu-entry-row:active {
+  background: #ece0ff;
+}
+
+.ty-baidu-entry-row .ty-track-meta {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ty-baidu-entry-row .ty-track-title {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ty-baidu-entry-row .ty-track-sub {
+  display: block;
+  max-width: 100%;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
+.ty-baidu-entry-icon {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 13px;
+}
+
+.ty-baidu-dir-icon {
+  color: #7a45d6;
+  background: #efe5ff;
+}
+
+.ty-baidu-file-icon {
+  color: #5f63e8;
+  background: #e9e9ff;
+}
+
+.ty-baidu-row-caret {
+  flex: 0 0 auto;
+  color: #b3a3d6;
+}
+
+.ty-baidu-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 9px;
+  padding: 36px 16px;
+  font-size: 12.5px;
+  color: #9a8db5;
+}
+
+.ty-baidu-load-more {
+  padding: 14px 16px;
+}
+
+.ty-baidu-empty.ty-baidu-empty {
+  flex-direction: column;
+  gap: 9px;
+  margin: 10px;
+  padding: 30px 18px;
+  border-radius: 16px;
+  background: #faf7ff;
+  border: 1px dashed #d9c8fa;
+  color: #9a8db5;
+  font-size: 12.5px;
+  line-height: 1.6;
+  text-align: center;
+}
+
+.ty-baidu-dir-error {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 10px;
+  margin: 10px 8px 4px;
+  padding: 14px;
+  border-radius: 15px;
+  border: 1px solid #f6d2de;
+  background: #fff1f5;
+  color: #c2386b;
+  font-size: 12px;
+  line-height: 1.55;
+  text-align: center;
+}
+
+.ty-baidu-dir-error svg {
+  flex: 0 0 auto;
+}
+
+.ty-baidu-dir-error .ty-soft-block {
+  width: 100%;
+  height: 40px;
+}
+
+.ty-baidu-more-btn {
+  display: block;
+  width: calc(100% - 16px);
+  height: 42px;
+  margin: 6px 8px 12px;
+  border-radius: 14px;
+  border: 1px solid #e0d2fa;
+  background: #f6efff;
+  color: #6d3bd1;
+  font-size: 13px;
+  font-weight: 650;
+  transition: background-color 0.18s ease, transform 0.16s ease;
+}
+
+.ty-baidu-more-btn:hover {
+  background: #efe4ff;
+}
+
+.ty-baidu-more-btn:active {
+  transform: scale(0.98);
+}
+
+.ty-baidu-more-btn:disabled {
+  opacity: 0.6;
+}
+
+/* Compact heights for short iPhone viewports */
+@media (max-height: 760px) {
+  .ty-baidu-list-shell {
+    height: clamp(220px, 40vh, 340px);
+  }
+  .ty-baidu-setup {
+    padding: 16px 14px 14px;
+  }
+}

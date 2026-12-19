@@ -10,6 +10,10 @@ import { pipeline } from "node:stream/promises";
 
 export const BAIDU_HOST = "127.0.0.1:8787";
 export const BAIDU_ORIGIN = `http://${BAIDU_HOST}`;
+// 开发预览页固定 5181；Vite 同源 /api/baidu 代理（changeOrigin）后 Host 改写为
+// 8787，但浏览器 Origin 头仍是 5181，需与 8787 一并放行。
+export const WEB_ORIGIN = "http://127.0.0.1:5181";
+const ALLOWED_ORIGINS = new Set([BAIDU_ORIGIN, WEB_ORIGIN]);
 export const CALLBACK_PATH = "/api/baidu/callback";
 export const REDIRECT_URI = `${BAIDU_ORIGIN}${CALLBACK_PATH}`;
 
@@ -26,7 +30,10 @@ const MAX_REDIRECTS = 5;
 const JSON_MAX_BYTES = 10 * 1024 * 1024;
 const FLOW_COOKIE = "baidu_oauth"; // 一次性授权流程绑定 cookie（私密随机值）
 const SESSION_COOKIE = "baidu_session"; // 会话定位 cookie（私密随机值）
-const TOKEN_ERRNOS = new Set([-6, 20016, 20017, 31045]);
+// xpan 业务接口（list/filemetas/下载）中表示 access_token 失效的 code：
+// -6 为通用鉴权失败；110/111 为百度官方“access token 无效/过期”；其余为令牌类 errno。
+const TOKEN_ERRNOS = new Set([-6, 110, 111, 20016, 20017, 31045]);
+// OAuth 换码接口中 110/111/2 表示授权码本身失效，语义不同于 xpan 令牌过期。
 const TOKEN_BAD_REQUEST = new Set([2, 110, 111]);
 
 const AUDIO_EXTS = new Set([
@@ -146,10 +153,7 @@ function escapeHtml(value) {
     .replaceAll("'", "&#39;");
 }
 
-function htmlPage(title, message, withBridge = false, ok = false) {
-  const bridge = withBridge
-    ? `<script>(function(){try{if(window.opener&&!window.opener.closed){window.opener.postMessage({type:"baidu-auth-result",ok:${ok ? "true" : "false"}},${JSON.stringify(BAIDU_ORIGIN)});}}catch(e){}})();</script>`
-    : "";
+function htmlPage(title, message, { ok = false, status = 200 } = {}) {
   const body = `<!doctype html>
 <html lang="zh-CN">
 <head>
@@ -168,20 +172,17 @@ function htmlPage(title, message, withBridge = false, ok = false) {
   <main class="card">
     <h1>${escapeHtml(title)}</h1>
     <p>${escapeHtml(message)}</p>
-    <a href="/">返回播放器窗口</a>
+    <a href="${WEB_ORIGIN}/">返回播放器</a>
   </main>
-  ${bridge}
 </body>
 </html>`;
   return {
-    status: 200,
+    status: ok ? 200 : status,
     headers: {
       "content-type": "text/html; charset=utf-8",
       "content-length": Buffer.byteLength(body),
       ...securityHeaders({
-        "content-security-policy": withBridge
-          ? "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'"
-          : "default-src 'none'; style-src 'unsafe-inline'",
+        "content-security-policy": "default-src 'none'; style-src 'unsafe-inline'",
       }),
     },
     body,
@@ -216,17 +217,28 @@ function cookieHeader(name, value, maxAgeSeconds) {
   return parts.join("; ");
 }
 
-// 规范化绝对路径：拒绝 .. 穿越、反斜杠与空字节；返回 null 表示非法。
+// searchParams.get 已做过一次百分号解码。若解码后仍残留形如 %2f/%5c/%00/%2e 的
+// 百分号转义，说明是双重编码的分隔符、空字节或编码点段攻击（如 %252f -> %2f）。
+// 普通百分号（如文件名 "100%喜欢.mp3"、末尾的 "100%"）不是两位十六进制转义，保留。
+const ENCODED_DANGEROUS_RE = /%(?:2f|5c|00|2e)/i;
+
+// 规范化绝对路径：词法消解 . / ..，拒绝反斜杠、空字节、编码穿越与逃出根的 ..。
+// 返回 null 表示非法。
 function normalizePath(input) {
   if (typeof input !== "string" || input.length === 0 || input.length > 4096) return null;
   if (input.includes("\0") || input.includes("\\")) return null;
-  const parts = [];
+  if (ENCODED_DANGEROUS_RE.test(input)) return null;
+  const stack = [];
   for (const segment of input.split("/")) {
     if (segment === "" || segment === ".") continue;
-    if (segment === "..") return null;
-    parts.push(segment);
+    if (segment === "..") {
+      if (stack.length === 0) return null; // 词法上已越过根，拒绝
+      stack.pop();
+      continue;
+    }
+    stack.push(segment);
   }
-  return `/${parts.join("/")}`;
+  return `/${stack.join("/")}`;
 }
 
 // 上游返回路径必须是规范的绝对路径（无尾部斜杠/重复斜杠/点段）。
@@ -358,7 +370,10 @@ export function createBaiduHandler(options = {}) {
     const controller = new AbortController();
     const timer = setTimeout(() => controller.abort(), timeoutMs);
     try {
-      return await fetchImpl(url, { ...init, signal: controller.signal });
+      // token/list/filemetas 均携带 client_secret 或 access_token：
+      // 绝不允许 fetch 自动跟随到重定向目标（可能把凭证带离百度域）。
+      // 媒体 dlink 由 openUpstreamMedia 用 redirect:"manual" 逐跳手动校验。
+      return await fetchImpl(url, { redirect: "error", ...init, signal: controller.signal });
     } finally {
       clearTimeout(timer);
     }
@@ -429,6 +444,7 @@ export function createBaiduHandler(options = {}) {
         htmlPage(
           "百度网盘尚未配置",
           "服务器未配置 BAIDU_APP_KEY 与 BAIDU_SECRET_KEY，请在 player/.env 中填写凭证并重启 dev:baidu。",
+          { status: 503 },
         ),
       );
       return;
@@ -460,9 +476,9 @@ export function createBaiduHandler(options = {}) {
     const upstreamError = url.searchParams.get("error");
     const flowToken = cookies[FLOW_COOKIE];
 
-    const fail = (message) => {
+    const fail = (message, status = 400) => {
       if (flowToken) rememberFlowError(flowToken, message);
-      sendHtml(res, htmlPage("百度网盘授权失败", message, true, false));
+      sendHtml(res, htmlPage("百度网盘授权失败", message, { status }));
     };
 
     // 无 flow cookie：无法绑定发起浏览器，直接拒绝。
@@ -494,7 +510,10 @@ export function createBaiduHandler(options = {}) {
     try {
       token = await exchangeCode(code, state);
     } catch (error) {
-      fail(error instanceof BaiduHttpError ? error.message : "无法连接百度授权服务，请稍后重试。");
+      fail(
+        error instanceof BaiduHttpError ? error.message : "无法连接百度授权服务，请稍后重试。",
+        error instanceof BaiduHttpError && error.status >= 500 ? 502 : 400,
+      );
       return;
     }
 
@@ -515,7 +534,7 @@ export function createBaiduHandler(options = {}) {
       active: new Set(),
     });
 
-    sendHtml(res, htmlPage("百度网盘连接成功", "已完成授权，可以返回播放器窗口选择目录并播放其中的音视频。", true, true), {
+    sendHtml(res, htmlPage("百度网盘连接成功", "已完成授权，可以返回播放器窗口选择目录并播放其中的音视频。", { ok: true }), {
       "set-cookie": cookieHeader(SESSION_COOKIE, secret, Math.max(0, Math.floor((token.expiresAt - Date.now()) / 1000))),
     });
   }
@@ -540,7 +559,13 @@ export function createBaiduHandler(options = {}) {
       return;
     }
 
-    const dir = canonicalAbsolutePath(url.searchParams.get("dir") ?? "/");
+    const rawDir = url.searchParams.get("dir") ?? "/";
+    // dir 必须是绝对路径（带前导 /），拒绝相对路径被默默补全。
+    if (!rawDir.startsWith("/")) {
+      errorResponse(res, 400, "目录路径必须以 / 开头。");
+      return;
+    }
+    const dir = normalizePath(rawDir);
     if (!dir) {
       errorResponse(res, 400, "目录路径无效，已拒绝越界访问。");
       return;
@@ -631,8 +656,11 @@ export function createBaiduHandler(options = {}) {
 
     const response = await baiduFetch(metaUrl, { headers: { "user-agent": UPSTREAM_UA } });
     const payload = await readJsonResponse(response);
+    const metaCode = payload.errno ?? payload.error_code;
     if (payload.errno !== 0 || payload.error_code) {
-      if (TOKEN_ERRNOS.has(payload.errno ?? payload.error_code)) {
+      if (TOKEN_ERRNOS.has(metaCode)) {
+        // filemetas 明确判定令牌过期：必须真正销毁会话，避免继续用死令牌重试。
+        destroySession(session.secret, session);
         throw new BaiduHttpError(401, "百度登录已过期，请重新连接。");
       }
       throw new BaiduHttpError(502, upstreamErrorReason(payload));
@@ -754,7 +782,10 @@ export function createBaiduHandler(options = {}) {
       res.removeListener("close", onClientClose);
       session.active.delete(controller);
       if (error instanceof BaiduHttpError) {
-        errorResponse(res, error.status, error.message);
+        // 401 时服务端会话已销毁，同步清掉浏览器里的失效会话 cookie。
+        const extra =
+          error.status === 401 ? { "set-cookie": cookieHeader(SESSION_COOKIE, "", 0) } : {};
+        errorResponse(res, error.status, error.message, extra);
       } else {
         errorResponse(res, 502, "无法连接百度播放服务，请稍后重试。");
       }
@@ -820,7 +851,7 @@ export function createBaiduHandler(options = {}) {
         return;
       }
       const origin = req.headers.origin;
-      if (origin && origin !== BAIDU_ORIGIN) {
+      if (origin && !ALLOWED_ORIGINS.has(origin)) {
         errorResponse(res, 403, "禁止跨站访问该接口。");
         return;
       }
