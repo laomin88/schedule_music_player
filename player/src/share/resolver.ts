@@ -420,7 +420,7 @@ function parseDouyinWork(html: string, id: string | null): RawWork | null {
     metaContent(html, 'og:video:url') ??
     metaContent(html, 'og:video') ??
     metaContent(html, 'twitter:player:stream');
-  const ldUrls = extractJsonLd(html).flatMap((item) => collectContentUrls(item));
+  const ldUrls = extractJsonLd(html).flatMap((root) => collectContentUrls(root));
   const mediaUrls = [...(ogVideo ? [ogVideo] : []), ...ldUrls];
   if (mediaUrls.length > 0) {
     return { id: id ?? undefined, title: metaContent(html, 'og:title') ?? undefined, mediaUrls };
@@ -522,7 +522,7 @@ function parseXhsWork(html: string, id: string | null): RawWork | null {
     metaContent(html, 'og:video:secure_url') ??
     metaContent(html, 'og:video:url') ??
     metaContent(html, 'og:video');
-  const ldUrls = extractJsonLd(html).flatMap((item) => collectContentUrls(item));
+  const ldUrls = extractJsonLd(html).flatMap((root) => collectContentUrls(root));
   const mediaUrls = [...(ogVideo ? [ogVideo] : []), ...ldUrls];
   if (mediaUrls.length > 0) {
     return {

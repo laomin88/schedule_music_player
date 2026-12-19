@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+
+    <!-- Debug-only Application. The installed apksim image has a broken system
+         MIME map, which makes Capacitor serve JS/CSS without a content type.
+         See DebugApplication.java. -->
+    <application android:name="com.tingyu.player.DebugApplication" />
+
+</manifest>
