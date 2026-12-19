@@ -427,7 +427,8 @@ function asNumber(value: unknown, fallback: number): number {
 }
 
 /** Bundled demo tracks whose ids are stable across reloads (no credentials). */
-const DEMO_TRACK_IDS = new Set(["demo-evening", "demo-tide", "demo-garden"]);
+// NAS tracks use stable opaque identifiers, never physical paths or stream URLs.
+const stableTrack = (id: string) => /^(?:demo-(?:evening|tide|garden)|nas-[a-f0-9]{64})$/.test(id);
 /** Finite fallback when a persisted duration limit cannot be understood. */
 const DEFAULT_DURATION_MINUTES = 30;
 
@@ -472,14 +473,12 @@ function sanitizeSchedule(raw: unknown): PlaySchedule | null {
     target = { kind: "current" };
   } else if (rawTarget && rawTarget.kind === "track") {
     const rawId = typeof rawTarget.trackId === "string" ? rawTarget.trackId : "";
-    const demo = DEMO_TRACK_IDS.has(rawId);
+    const stable = stableTrack(rawId);
     target = {
       kind: "track",
-      // Only the bundled demo ids are meaningful after a reload; anything
-      // else (session ids, URLs, paths) becomes "needs reselecting".
-      trackId: demo ? rawId : "",
+      trackId: stable ? rawId : "",
       trackTitle:
-        demo && typeof rawTarget.trackTitle === "string"
+        stable && typeof rawTarget.trackTitle === "string"
           ? rawTarget.trackTitle.slice(0, 200)
           : undefined,
     };
@@ -597,7 +596,7 @@ export function sanitizeStore(raw: unknown): ScheduleStore {
 
 /**
  * Persistable form of a target. Session ids, file paths, temporary URLs and
- * links must never reach localStorage: only the bundled demo ids survive, and
+ * links must never reach localStorage: only the bundled demo and NAS ids survive, and
  * every other track keeps just the "reselect required" semantics (empty id).
  */
 function serializeTarget(target: ScheduleTarget): ScheduleTarget {
@@ -609,7 +608,7 @@ function serializeTarget(target: ScheduleTarget): ScheduleTarget {
     };
   }
   if (target.kind !== "track") return { kind: "current" };
-  if (!DEMO_TRACK_IDS.has(target.trackId)) {
+  if (!stableTrack(target.trackId)) {
     return { kind: "track", trackId: "" };
   }
   return { kind: "track", trackId: target.trackId, trackTitle: target.trackTitle };

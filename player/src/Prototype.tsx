@@ -117,6 +117,9 @@ import {
 } from "./playlists";
 
 /* ---------------------------------- types --------------------------------- */
+const onNas = document.documentElement.hasAttribute("data-fnos");
+const art = (name: string) => (onNas ? "/app/tingyu/assets/" : "/assets/player/") + name;
+const sample = (id: string, file: string) => onNas ? "/app/tingyu/media/demo-" + id : "/assets/player/" + file;
 const isNativeApp = document.documentElement.hasAttribute("data-native");
 type NearbyDevice = { id: string; name: string; state: "nearby" | "pairing" | "paired" | "connected" };
 const deviceLabels = { nearby: "附近设备", pairing: "配对中…", paired: "已配对", connected: "音频已连接" };
@@ -143,7 +146,7 @@ const isIOSApp = isNativeApp && Capacitor.getPlatform() === "ios";
 const shareLabels = { douyin: "抖音", xiaohongshu: "小红书", file: "系统分享" };
 const phaseLabels = { resolving: "正在解析作品…", downloading: "正在下载到本机…", saving: "正在保存…" };
 type ShareJob = Pending & { title?: string };
-type SourceKind = Item["platform"] | "demo" | "local" | "baidu" | "http";
+type SourceKind = Item["platform"] | "demo" | "local" | "baidu" | "http" | "nas";
 type Mode = "listen" | "video";
 type PlayMode = "normal" | "shuffle" | "repeat-one" | "repeat-all";
 const PLAY_MODE_ORDER: PlayMode[] = ["normal", "shuffle", "repeat-one", "repeat-all"];
@@ -492,7 +495,7 @@ const DEMO_TRACKS: Track[] = [
     artist: "岛屿乐队",
     sourceLabel: "内置演示",
     kind: "demo",
-    src: "/assets/player/evening.mp4",
+    src: sample("evening", "evening.mp4"),
     duration: 248,
     peaks: EVENING_PEAKS,
     video: true,
@@ -504,10 +507,10 @@ const DEMO_TRACKS: Track[] = [
     artist: "林川",
     sourceLabel: "内置演示",
     kind: "demo",
-    src: "/assets/player/tide.m4a",
+    src: sample("tide", "tide.m4a"),
     duration: 161,
     peaks: TIDE_PEAKS,
-    cover: "/assets/player/tide.png",
+    cover: art("tide.png"),
     demo: true,
   },
   {
@@ -516,10 +519,10 @@ const DEMO_TRACKS: Track[] = [
     artist: "小满",
     sourceLabel: "内置演示",
     kind: "demo",
-    src: "/assets/player/garden.m4a",
+    src: sample("garden", "garden.m4a"),
     duration: 185,
     peaks: GARDEN_PEAKS,
-    cover: "/assets/player/garden.png",
+    cover: art("garden.png"),
     demo: true,
   },
 ];
@@ -705,6 +708,7 @@ function shareTrack(item: Item): Track {
 }
 
 function SourceBadge({ kind, demo, label }: { kind: SourceKind; demo?: boolean; label?: string }) {
+  if (kind === "nas") return <span className="ty-badge ty-badge-local"><HardDrive size={11}/> NAS</span>;
   if (label === "网盘缓存")
     return (
       <span className="ty-badge ty-badge-baidu">
@@ -760,7 +764,7 @@ function TrackThumb({ track, size = 46 }: { track: Track; size?: number }) {
     return (
       <img
         className="ty-thumb-img ty-thumb-disc"
-        src="/assets/player/disc.png"
+        src={art("disc.png")}
         alt=""
         style={{ width: size, height: size }}
         draggable={false}
@@ -783,7 +787,7 @@ function DiscArt({ track, spinning }: { track: Track; spinning: boolean }) {
       {!discFailed ? (
         <img
           className="ty-disc-img"
-          src="/assets/player/disc.png"
+          src={art("disc.png")}
           alt=""
           draggable={false}
           onError={() => setDiscFailed(true)}
@@ -971,7 +975,29 @@ function IOSVolumeSlider() {
 
 /* ---------------------------------- app ----------------------------------- */
 
-export default function Prototype() {
+interface NasHost {
+  background: boolean;
+  catalog: {id: string; title: string; folder: string; video: boolean}[];
+  refresh: () => Promise<void>;
+  render: (player: {
+    current: Track; tracks: Track[]; queue: Track[]; playlists: Playlist[];
+    playing: boolean; time: number; rate: number; playMode: PlayMode;
+    favorites: Set<string>; favorite: (id: string) => void;
+    openLibrary: () => void; openPlaylists: () => void; add: () => void;
+    play: (id: string, position?: number, speed?: number, ids?: string[], mode?: PlayMode) => void;
+    playInQueue: (id: string) => void;
+    pause: () => void;
+  }) => React.ReactNode;
+}
+
+function nasTracks(catalog: NasHost["catalog"]): Track[] {
+  return catalog.filter(t => /^[a-f0-9]{64}$/.test(t.id)).map(t => ({
+    id: "nas-" + t.id, title: t.title, artist: t.folder, kind: "nas", sourceLabel: "NAS 曲库",
+    src: "/app/tingyu/media/" + t.id, video: t.video, duration: 0, peaks: makePeaks(hashStringSeed(t.id)),
+  }));
+}
+
+export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   const { device } = useMobileDevice();
   const keyboard = useKeyboard();
 
@@ -982,9 +1008,37 @@ export default function Prototype() {
   if (!playlistBootRef.current) playlistBootRef.current = loadPlaylistStore(isNativeApp);
   const playlistBoot = playlistBootRef.current;
 
-  const [tracks, setTracks] = useState<Track[]>(() => initialTracksFromPlaylistBoot(playlistBoot));
+  const [tracks, setTracks] = useState<Track[]>(() => [...initialTracksFromPlaylistBoot(playlistBoot), ...nasTracks(fnos?.catalog ?? [])]);
   const [currentId, setCurrentId] = useState<string>(DEMO_TRACKS[0].id);
-  const [favorites, setFavorites] = useState<Set<string>>(new Set(["demo-evening"]));
+  const [favorites, setFavorites] = useState<Set<string>>(() => {
+    if (fnos) {
+      try {
+        const ids = JSON.parse(localStorage.getItem("ty-fnos-favorites") || "null");
+        if (Array.isArray(ids)) return new Set(ids.filter(id => tracks.some(t => t.id === id)));
+      } catch { /* Browser storage is optional. */ }
+    }
+    return new Set(["demo-evening"]);
+  });
+  useEffect(() => {
+    if (!onNas) return;
+    try {
+      localStorage.setItem("ty-fnos-favorites", JSON.stringify([...favorites].filter(id => /^(demo-|nas-)/.test(id))));
+    } catch { /* Private browsing. */ }
+  }, [favorites]);
+  const catalog = fnos?.catalog;
+  const lastCatalog = useRef(catalog);
+  useEffect(() => {
+    if (!catalog || lastCatalog.current === catalog) return;
+    lastCatalog.current = catalog;
+    const entries = nasTracks(catalog);
+    setTracks(prev => {
+      const existing = new Map(prev.map(t => [t.id, t]));
+      return [...prev.filter(t => t.kind !== "nas"), ...entries.map(t => existing.get(t.id) ?? t)];
+    });
+    if (currentId.startsWith("nas-") && !entries.some(t => t.id === currentId)) setCurrentId(DEMO_TRACKS[0].id);
+  }, [catalog, currentId]);
+  const background = fnos?.background ?? false;
+  const handoff = useRef<{id: string; position: number} | null>(null);
   const [filter, setFilter] = useState<"all" | "fav">("all");
 
   const [mode, setMode] = useState<Mode>("listen");
@@ -1430,7 +1484,7 @@ export default function Prototype() {
 
   const refreshBaiduStatus = useCallback(
     async (options?: { silent?: boolean }): Promise<BaiduStatus | null> => {
-      if (isNativeApp) return null;
+      if (isNativeApp || onNas) return null;
       if (!options?.silent) setBaiduStatusState("loading");
       const epoch = baiduEpochRef.current;
       try {
@@ -1775,6 +1829,10 @@ export default function Prototype() {
           /* seek not ready yet; appearance-only position */
         }
       }
+      if (handoff.current?.id === current.id) {
+        el.currentTime = handoff.current.position;
+        handoff.current = null;
+      }
       // Unified play intent: start as soon as metadata is available.
       if (playIntentRef.current) {
         playIntentRef.current = false;
@@ -1813,7 +1871,7 @@ export default function Prototype() {
 
   const handlePlay = useCallback(async (): Promise<boolean> => {
     const el = audioRef.current;
-    if (!el || !current) return false;
+    if (background || !el || !current) return false;
     // Remember which run this attempt belongs to, so a late rejection from a
     // replaced track/task cannot clear or report against the new one.
     const pendingAtStart = pendingPlayRef.current;
@@ -1848,7 +1906,7 @@ export default function Prototype() {
       }
       return false;
     }
-  }, [current, showToast]);
+  }, [current, showToast, background]);
   // Keep addTracks stable across track changes: handlePlay depends on the
   // current track, so callers hold the latest implementation through a ref.
   const handlePlayRef = useRef(handlePlay);
@@ -2429,6 +2487,7 @@ export default function Prototype() {
         return { ...prev, fired, schedules: nextSchedules };
       });
 
+      if (background) return;
       if (closedNow) {
         showToast("定时关闭优先", "到点的定时任务本次已跳过。");
         return;
@@ -2465,7 +2524,7 @@ export default function Prototype() {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", tick);
     };
-  }, [commitScheduleStore, setPlayLimit, showToast]);
+  }, [commitScheduleStore, setPlayLimit, showToast, background]);
 
   /* ------------------------------ queue logic ------------------------------ */
 
@@ -4323,10 +4382,36 @@ export default function Prototype() {
   const [bgOk, setBgOk] = useState(true);
 
   return (
-    <div className="ty-root" style={{ "--ty-scale": scale } as CSSProperties}>
+    <>
+    {fnos?.render({
+      current, tracks, queue: queueTracks, playlists, playing, time, rate, playMode,
+      favorites, favorite: toggleFavorite,
+      openLibrary: () => openSheet("library"), openPlaylists: openMyPlaylists, add: () => openSheet("add"),
+      playInQueue: (id) => playTrack(id),
+      pause: () => {
+        audioRef.current?.pause();
+        playIntentRef.current = false;
+        pendingPlayRef.current = null;
+        setPlayLimit(null);
+        setSheet(null);
+      },
+      play: (id, position, speed, ids, remoteMode) => {
+        if (speed) setRate(speed);
+        if (position !== undefined) {
+          if (id === currentId) seekTo(position);
+          else handoff.current = {id, position};
+        }
+        if (ids?.includes(id)) {
+          if (remoteMode) setPlayMode(remoteMode);
+          applyQueue({ playlistId: "nas-queue", trackIds: ids });
+          playTrack(id);
+        } else playFromLibrary(id);
+      },
+    })}
+    <div className="ty-root" hidden={background} style={{ "--ty-scale": scale } as CSSProperties}>
       <div className="ty-stage">
         {bgOk ? (
-          <img className="ty-bg" src="/assets/player/bg.png" alt="" draggable={false} onError={() => setBgOk(false)} />
+          <img className="ty-bg" src={art("bg.png")} alt="" draggable={false} onError={() => setBgOk(false)} />
         ) : null}
         <div className="ty-bg-fallback" aria-hidden="true" />
 
@@ -4609,7 +4694,7 @@ export default function Prototype() {
       {/* ============================== Sheets ============================== */}
 
       {/* Library */}
-      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description={isNativeApp ? "内置演示、本地文件、HTTPS 直链与分享作品" : "内置演示、本地文件、百度网盘、分享作品与 HTTP 直链"}>
+      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description={onNas ? "NAS 曲库、内置作品、本地文件与分享链接" : isNativeApp ? "内置演示、本地文件、HTTPS 直链与分享作品" : "内置演示、本地文件、百度网盘、分享作品与 HTTP 直链"}>
         <button type="button" className="sheet-close" aria-label="关闭媒体库" onClick={() => { keyboard.hide(); setSheet(null); }}><X size={18}/></button>
               <div className="ty-sheet-search">
           <MagnifyingGlass size={17} />
@@ -4652,6 +4737,13 @@ export default function Prototype() {
           <CaretRight size={17} weight="bold" />
         </button>
 
+        {fnos && <button type="button" className="ty-playlist-entry" onClick={() => {
+          void fnos.refresh().then(() => showToast("NAS 曲库已刷新")).catch(() => showToast("无法刷新 NAS 曲库"));
+        }}>
+          <span className="ty-playlist-entry-icon"><HardDrive size={21}/></span>
+          <span className="ty-playlist-entry-text"><strong>NAS 曲库 · {tracks.filter(t => t.kind === "nas").length} 首</strong>
+            <small>应用共享 / tingyu / Music · 点击刷新</small></span><ArrowCounterClockwise size={18}/>
+        </button>}
         <div className="ty-source-grid">
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("local"); setSheet("add"); }}>
             <span className="ty-source-icon ty-source-local"><FolderOpen size={22} weight="fill" /></span>
@@ -4662,7 +4754,7 @@ export default function Prototype() {
             <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
             <span className="ty-source-name">百度网盘</span>
             <span className="ty-source-desc">
-              {isNativeApp ? "导入同步文件夹" : baiduStatus?.connected ? "已连接 · 浏览目录" : "缓存或导入"}
+              {isNativeApp || onNas ? "导入同步文件夹" : baiduStatus?.connected ? "已连接 · 浏览目录" : "缓存或导入"}
             </span>
           </button>
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("link"); setSheet("add"); }}>
@@ -4702,7 +4794,7 @@ export default function Prototype() {
                       >
                         <Heart size={18} weight={favorites.has(t.id) ? "fill" : "regular"} />
                       </button>
-                      {t.kind !== "demo" ? (
+                      {t.kind !== "demo" && t.kind !== "nas" ? (
                         <button type="button" className="ty-row-del" aria-label={`移除 ${t.title}`} onClick={() => removeTrack(t.id)}>
                           <Trash size={17} />
                         </button>
@@ -4762,9 +4854,9 @@ export default function Prototype() {
           </div>
         ) : null}
 
-        {addTab === "baidu" && isNativeApp ? (
+        {addTab === "baidu" && (isNativeApp || onNas) ? (
           <div className="ty-add-panel ty-baidu-panel">
-            <p className="ty-add-hint">移动端暂不支持本机网盘服务，可在电脑上使用「按需缓存」；已下载到本机的同步文件夹仍可导入。</p>
+            <p className="ty-add-hint">{onNas ? "选择当前设备上已下载的同步文件夹，或为听屿授权 NAS 上的百度网盘同步目录。" : "移动端暂不支持本机网盘服务，可在电脑上使用「按需缓存」；已下载到本机的同步文件夹仍可导入。"}</p>
             <button
               type="button"
               className="ty-personal-card"
@@ -5412,9 +5504,9 @@ export default function Prototype() {
             cancelEditor();
           }
         }}
-        title="定时"
+        title={onNas ? "本机定时" : "定时"}
         description={
-          sleep
+          onNas ? "只在本机播放页面运行。关页后仍需执行的计划请在 NAS 后台创建。" : sleep
             ? `定时关闭剩余 ${formatTime(sleepRemaining)}`
             : schedules.length > 0
               ? `${enabledScheduleCount} / ${schedules.length} 个定时任务已启用`
@@ -6008,11 +6100,13 @@ export default function Prototype() {
         open={sheet === "output"}
         onOpenChange={(o) => setSheet(o ? "output" : null)}
         title="音频输出"
-        description={isIOSApp
-          ? (muted ? "听屿已静音。点左侧扬声器恢复声音。" : "播放时，滑块和侧边按键都可调节系统媒体音量。")
-          : canRefreshOutputs
-            ? "从系统设置返回后，设备列表会自动刷新"
-            : outputPickerSupported ? "选择播放设备或跟随系统输出" : "音乐跟随系统输出"}
+        description={onNas
+          ? "此处只控制本机。在顶部切换到 NAS 后台可设置 NAS 音箱。"
+          : isIOSApp
+            ? (muted ? "听屿已静音。点左侧扬声器恢复声音。" : "播放时，滑块和侧边按键都可调节系统媒体音量。")
+            : canRefreshOutputs
+              ? "从系统设置返回后，设备列表会自动刷新"
+              : outputPickerSupported ? "选择播放设备或跟随系统输出" : "音乐跟随系统输出"}
         snap={0.82}
       >
         <div className={`ty-volume-row${isIOSApp ? " is-system" : ""}`}>
@@ -6652,7 +6746,7 @@ export default function Prototype() {
           </MobileScroll>
         </div>
         <p className="ty-sheet-note">
-          <Info size={13} /> 歌单保存在本机：内置演示与可恢复的直链刷新后保留；本地文件、百度网盘等仅本次有效。
+          <Info size={13} /> {onNas ? "歌单保存在此浏览器。NAS 曲目与内置作品可用于后台计划，手动导入的文件仅本次有效。" : "歌单保存在本机：内置演示与可恢复的直链刷新后保留；本地文件、百度网盘等仅本次有效。"}
         </p>
       </BottomSheet>
 
@@ -6991,6 +7085,6 @@ export default function Prototype() {
         </div>
       </BottomSheet>
     </div>
+    </>
   );
 }
-

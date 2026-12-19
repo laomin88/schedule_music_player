@@ -11,7 +11,7 @@
 
 ## 飞牛 NAS 版
 
-[听屿 fnOS 版](player/fnos/README.md) 在 NAS 后台按计划向已配对的蓝牙音箱播放音乐。通过飞牛桌面管理曲目、播放时间和输出设备。支持 x86_64，需要 Node.js v24、蓝牙适配器、BlueZ、BlueALSA 和带 ALSA 输出的 FFmpeg。
+[听屿 fnOS 版](player/fnos/README.md) 支持在「本机播放」和「NAS 后台」之间切换。手机或电脑可以直接播放 NAS 曲库，使用移动端的只听、视频、收藏、队列、歌单、倍速与定时功能。NAS 后台可以在关闭页面后执行播放计划。应用适用于 x86_64，依赖 Node.js v24。只有 NAS 蓝牙输出需要适配器、BlueZ、BlueALSA 和带 ALSA 输出的 FFmpeg。
 
 ## 开发与调试
 

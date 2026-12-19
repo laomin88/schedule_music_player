@@ -15,12 +15,14 @@ for (const event of ['install', 'upgrade', 'uninstall', 'config']) {
     writeFileSync(resolve(stage, 'cmd', event + '_' + step), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
   }
 }
-for (const file of ['fnos/server.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'src/schedule.ts']) {
+for (const file of ['fnos/server.mjs', 'fnos/folders.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'fnos/media.mjs', 'src/schedule.ts', 'server/share.ts', 'src/share/resolver.ts']) {
   cpSync(resolve(dir, '..', file), resolve(app, file));
 }
 cpSync(resolve(dir, '../../LICENSE'), resolve(app, 'LICENSE'));
 const player = resolve(dir, '../public/assets/player');
-cpSync(resolve(player, 'tide.m4a'), resolve(app, 'tide.m4a'));
+for (const name of ['tide.m4a', 'garden.m4a', 'evening.mp4']) {
+  cpSync(resolve(player, name), resolve(app, name));
+}
 mkdirSync(resolve(app, 'ui/images'), { recursive: true });
 for (const size of [64, 256]) {
   const file = resolve(stage, size === 64 ? 'ICON.PNG' : 'ICON_256.PNG');
@@ -29,8 +31,18 @@ for (const size of [64, 256]) {
 }
 await build({
   configFile: false, root: resolve(dir, 'ui'), base: '/app/tingyu/', publicDir: false,
-  plugins: [react()], build: { outDir: resolve(app, 'www'), emptyOutDir: true },
+  plugins: [react(), {
+    name: 'fnos-mobile-controls', enforce: 'pre',
+    resolveId(source, importer) {
+      if (source === './mobile' && importer === resolve(dir, '../src/Prototype.tsx')) {
+        return resolve(dir, '../src/native/runtime.tsx');
+      }
+    },
+  }], build: { outDir: resolve(app, 'www'), emptyOutDir: true },
 });
+for (const file of ['disc.png', 'bg.png', 'tide.png', 'garden.png']) {
+  cpSync(resolve(player, file), resolve(app, 'www/assets', file));
+}
 const version = /^version=(.+)$/m.exec(readFileSync(resolve(stage, 'manifest'), 'utf8'))[1];
 if (!process.argv.includes('--preview')) {
   execFileSync(process.env.FNPACK || 'fnpack', ['build', '--nosign'], { cwd: stage, stdio: 'inherit' });

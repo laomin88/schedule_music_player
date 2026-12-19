@@ -1,16 +1,19 @@
 import { createServer } from 'node:http';
-import { chmodSync, readFileSync, realpathSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { streamTrack, mediaType } from './media.mjs';
+import { serveShare } from '../server/share.ts';
+import { nasDirectories } from './folders.mjs';
 import { Engine, scan } from './engine.mjs';
 
 const prefix = '/app/tingyu';
 const types = { js: 'text/javascript', png: 'image/png', css: 'text/css', html: 'text/html' };
 
-export async function application({ home, data, roots, audio }) {
+export async function application({ home, data, roots = [], directories, audio }) {
   const engine = new Engine(join(data, 'state.json'), audio);
   const demo = realpathSync(join(home, 'tide.m4a'));
-  let warnings, scanning, probing;
+  let warnings, folders, live, scanning, probing;
   let outputs = { speakers: [], issues: [], controllers: [] };
   let discovery, radio;
   async function bluetooth(task) {
@@ -20,9 +23,16 @@ export async function application({ home, data, roots, audio }) {
     finally { radio = null; }
   }
   async function refresh() {
-    const result = await scan(roots, demo);
+    const access = directories ? await directories() : {roots, live:false};
+    const result = await scan(access.roots, demo);
+    for (const [id, title, file] of [['demo-evening', '晚风现场', 'evening.mp4'], ['demo-garden', '林间来信', 'garden.m4a']]) {
+      const path = join(home, file);
+      if (existsSync(path)) result.files.set(id, {id, title, folder: '听屿内置', path: realpathSync(path)});
+    }
     engine.files = result.files;
     warnings = result.warnings;
+    folders = result.folders;
+    live = access.live;
   }
   await refresh();
   async function post(route, body, user) {
@@ -68,18 +78,22 @@ export async function application({ home, data, roots, audio }) {
         break;
       }
       case '/plan': engine.edit(body); break;
-      case '/play': void engine.start([body.id]); break;
+      case '/play':
+        void engine.start(body.ids ?? [body.id], null, false,
+          {index:body.index, mode:body.mode, position:body.position, speed:body.speed});
+        break;
+      case '/control': engine.control(body.action, body.value); break;
       case '/sample': void engine.start(['demo-tide'], null, true); break;
       case '/stop': engine.stop(); engine.log('手动停止'); break;
       default: throw new Error('未知操作。');
     }
     return engine.status();
   }
-  const library = () => ({ tracks: Array.from(engine.files.values(), ({ id, title, folder }) => ({ id, title, folder })), warnings });
+  const library = () => ({ tracks: Array.from(engine.files.values(), ({ id, title, folder, rootId, path }) => ({ id, title, folder, rootId, video: mediaType(path)?.startsWith('video/') })), warnings, folders, live, fnos: !!directories });
   const server = createServer(async (req, res) => {
     res.setHeader('Cache-Control', 'no-store');
     res.setHeader('X-Content-Type-Options', 'nosniff');
-    res.setHeader('Content-Security-Policy', "default-src 'self'; object-src 'none'; frame-ancestors 'self'; base-uri 'none'");
+    res.setHeader('Content-Security-Policy', "default-src 'self'; style-src 'self' 'unsafe-inline'; media-src 'self' blob: https: http:; img-src 'self' blob: data:; object-src 'none'; frame-ancestors 'self'; base-uri 'none'");
     function json(code, value) {
       res.writeHead(code, { 'Content-Type': 'application/json; charset=utf-8' });
       res.end(JSON.stringify(value));
@@ -90,10 +104,15 @@ export async function application({ home, data, roots, audio }) {
     const path = req.url.split('?')[0];
     if (path !== prefix && !path.startsWith(prefix + '/')) return json(404, {});
     const route = path.slice(prefix.length);
+    if ((req.method === 'GET' || req.method === 'HEAD') && route.startsWith('/media/')) {
+      const track = engine.files.get(route.slice('/media/'.length));
+      if (!track) return json(404, {});
+      return streamTrack(req, res, track);
+    }
     if (req.method === 'GET') {
       if (route === '/status') return json(200, engine.status());
       if (route === '/library') return json(200, library());
-      const file = route === '' || route === '/' ? 'index.html' : route.slice(1);
+      const file = route === '' || route === '/' || route === '/callback.html' ? 'index.html' : route.slice(1);
       if (file !== 'index.html' && !/^assets\/[\w.-]+\.(css|js|png)$/.test(file)) return json(404, {});
       try {
         const bytes = readFileSync(join(home, 'www', file));
@@ -103,6 +122,7 @@ export async function application({ home, data, roots, audio }) {
     }
     if (req.method !== 'POST' || req.headers['content-type'] !== 'application/json' ||
         req.headers['x-tingyu'] !== '1' || req.headers['sec-fetch-site'] === 'cross-site') return json(403, {});
+    if (route === '/share') return serveShare(req, res);
     try {
       let raw = '';
       req.setEncoding('utf8');
@@ -137,10 +157,8 @@ export async function application({ home, data, roots, audio }) {
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(realpathSync(process.argv[1])).href) {
-  const { TRIM_APPDEST: home, TRIM_PKGVAR: data, TRIM_DATA_SHARE_PATHS, TRIM_DATA_ACCESSIBLE_PATHS } = process.env;
-  const roots = [TRIM_DATA_SHARE_PATHS || '/var/apps/tingyu/share/Music', TRIM_DATA_ACCESSIBLE_PATHS || '']
-    .flatMap(s => s.split(':')).filter(s => s.startsWith('/') && resolve(s) !== '/');
-  const { server, shutdown } = await application({ home, data, roots });
+  const { TRIM_APPDEST: home, TRIM_PKGVAR: data } = process.env;
+  const { server, shutdown } = await application({ home, data, directories: nasDirectories() });
   const socket = join(home, 'app.sock');
   server.listen(socket, () => chmodSync(socket, 0o660));
   for (const sig of ['SIGINT', 'SIGTERM']) process.once(sig, shutdown);

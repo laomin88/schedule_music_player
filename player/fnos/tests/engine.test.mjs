@@ -187,3 +187,134 @@ test('只有本次搜索的管理员可在两分钟内配对，连接成功不�
   assert.equal((await post('output', { address: speaker.address, volume: 12 })).status, 200);
   assert.deepEqual(engine.data.speaker, speaker);
 });
+
+test('NAS 播放器按队列、进度和倍速交接，暂停期间可定位，睡眠到期终止播放', async t => {
+  const plays = [];
+  const { engine } = fixture(t, {
+    connect: async () => {},
+    play: (track, address, volume, signal, seconds, position, speed) => {
+      plays.push({ title:track.title, position, speed, signal });
+      return once(signal, 'abort');
+    },
+  });
+  const ids = ['demo-tide','demo-garden'];
+  engine.files.set(ids[1], {title:'林间来信'});
+  t.after(() => engine.stop());
+  void engine.start(ids, null, false, {index:1, position:12, speed:1.25, mode:'repeat-all'});
+  await settle();
+  assert.equal(plays[0].title, '林间来信');
+  assert.equal(plays[0].position, 12);
+  assert.equal(engine.position(engine.playback.began+2000), 14.5);
+  assert.throws(() => engine.control('pause',ids[0]));
+  engine.control('pause',ids[1]);
+  assert.equal(plays[0].signal.aborted, true);
+  assert.equal(engine.status().playback.state, 'paused');
+  engine.control('seek',30);
+  engine.control('speed',1.75);
+  assert.equal(plays.length, 1);
+  engine.control('resume');
+  await settle();
+  assert.equal(plays[1].speed, 1.75);
+  assert.equal(plays[1].position, 30);
+  engine.control('next');
+  await settle();
+  assert.equal(plays[2].title,'潮汐');
+  assert.equal(plays[2].position,0);
+  engine.control('prev');
+  await settle();
+  assert.equal(plays[3].title,'林间来信');
+  engine.control('mode','repeat-one');
+  assert.equal(engine.playback.mode,'repeat-one');
+  engine.control('pick',ids[0]);
+  await settle();
+  assert.equal(plays[4].title,'潮汐');
+  engine.control('sleep',1);
+  engine.tick(engine.status().sleep);
+  assert.equal(plays[4].signal.aborted,true);
+  assert.equal(engine.status().playback.state,'idle');
+  assert.equal(engine.status().sleep,null);
+});
+
+test('拒绝临时文件链接和无效控制参数，解码器仅接收已校验的进度和倍速', t => {
+  const {engine} = fixture(t, {});
+  for (const ids of [[], ['file:///tmp/a'], ['blob:abc'], ['https://example.com'],[...item.ids,...item.ids]]) {
+    assert.throws(() => engine.start(ids));
+  }
+  for (const options of [{speed:3}, {mode:'bad'}, {position:-1}, {position:Infinity}, {index:1}]) {
+    assert.throws(() => engine.start(item.ids,null,false,options));
+  }
+  assert.throws(() => engine.control('sleep',1441));
+  assert.throws(() => ffmpegArgs(speaker.address,30,5,0,0));
+  const args = ffmpegArgs(speaker.address,30,null,9,1.5);
+  assert.equal(args[args.indexOf('-ss')+1],'9');
+  assert.equal(args[args.indexOf('-af')+1],'volume=0.3,atempo=1.5');
+});
+
+test('歌单计划保留独立快照，定时暂停可续播，旧版停止任务仍结束队列', async t => {
+  const {engine,reload} = fixture(t, { connect:async()=>{}, play:(_t,_a,_v,signal) => once(signal,'abort') });
+  const ids = [...item.ids];
+  engine.edit({...item,ids,playlistName:'睡前'},time(0));
+  ids[0] = 'changed';
+  engine.edit({...item,minute:2,action:'pause'},time(0));
+  engine.edit({...item,minute:3,action:'play-current'},time(0));
+  engine.edit({...item,minute:4,action:'stop'},time(0));
+  const schedules = engine.data.schedules;
+  delete schedules[3].pauseOnly;
+  engine.save({schedules});
+  const restarted = reload();
+  t.after(()=>restarted.stop());
+  assert.equal(restarted.data.schedules[0].playlistName,'睡前');
+  restarted.tick(time(1));
+  await settle();
+  assert.equal(restarted.playback.state,'playing');
+  restarted.tick(time(2));
+  assert.equal(restarted.playback.state,'paused');
+  restarted.tick(time(3));
+  await settle();
+  assert.equal(restarted.playback.state,'playing');
+  restarted.tick(time(4));
+  assert.equal(restarted.playback.state,'idle');
+});
+
+test('管理员可按范围读取内置与 NAS 音视频，拒绝越界、替换链接、非法分享与未授权访问',async t=>{
+  const home = temp(t);
+  const dir = join(home,'Music');
+  mkdirSync(dir);
+  const path = join(dir,'球场.mp4');
+  writeFileSync(path,'0123456789');
+  writeFileSync(join(home,'tide.m4a'),'tide');
+  const {server,shutdown} = await application({home,data:home,roots:[dir]});
+  t.after(shutdown);
+  server.listen(0,'127.0.0.1');
+  await once(server,'listening');
+  const base='http://127.0.0.1:'+server.address().port+'/app/tingyu/';
+  const headers={'X-Trim-Userid':'1','X-Trim-Isadmin':'true'};
+  const {tracks} = await (await fetch(base+'library',{headers})).json();
+  const track = tracks.find(t=>t.title==='球场');
+  assert.equal(track.video,true);
+  const url=base+'media/'+track.id;
+  const range = Range=>fetch(url,{headers:{...headers,Range}});
+  assert.equal((await fetch(url)).status,403);
+  assert.equal(await (await fetch(base+'media/demo-tide',{headers})).text(),'tide');
+  assert.equal((await fetch(base+'media/unlisted',{headers})).status,404);
+  const head=await fetch(url,{headers,method:'HEAD'});
+  assert.equal(head.headers.get('Content-Length'),'10');
+  assert.equal(head.headers.get('Content-Type'),'video/mp4');
+  assert.equal(await head.text(),'');
+  const chunk=await range('bytes=2-4');
+  assert.equal(chunk.status,206);
+  assert.equal(chunk.headers.get('Content-Range'),'bytes 2-4/10');
+  assert.equal(await chunk.text(),'234');
+  assert.equal(await (await range('bytes=-2')).text(),'89');
+  assert.equal(await (await range('bytes=7-')).text(),'789');
+  for (const r of ['bytes=11-','bytes=9-4','bytes=0-1,4-5','bytes=-']) {
+    assert.equal((await range(r)).status,416);
+  }
+  rmSync(path);
+  symlinkSync(join(home,'tide.m4a'),path);
+  assert.equal((await fetch(url,{headers})).status,404);
+  const share=extra=>fetch(base+'share',{method:'POST',headers:{...headers,'Content-Type':'application/json',...extra},
+    body:JSON.stringify({url:'http://127.0.0.1/',media:true})});
+  assert.equal((await share({})).status,403);
+  assert.equal((await share({'X-Tingyu':'1'})).status,400);
+});

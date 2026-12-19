@@ -79,9 +79,10 @@ export async function removeImport(key: string) {
 }
 
 async function webRequest(url: string, media: boolean, signal: AbortSignal): Promise<Hop> {
-  const res = await fetch('/api/share', {
-    method: 'POST', headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ url, media }), credentials: 'omit', signal,
+  const fnos = document.documentElement.hasAttribute('data-fnos');
+  const res = await fetch(fnos ? '/app/tingyu/share' : '/api/share', {
+    method: 'POST', headers: { 'Content-Type': 'application/json', ...(fnos ? { 'X-Tingyu': '1' } : {}) },
+    body: JSON.stringify({ url, media }), credentials: fnos ? 'same-origin' : 'omit', signal,
   });
   const type = res.headers.get('content-type') ?? '';
   if (res.status === 404 || res.status === 405 || type.includes('text/html')) {
