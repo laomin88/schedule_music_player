@@ -5,11 +5,13 @@ import {
   PencilSimple, Play, Plus, SpeakerHigh, Trash, Waveform, X, WarningCircle, MagnifyingGlass,
 } from '@phosphor-icons/react';
 import { REPEAT_OPTIONS, WEEKDAY_LABELS, pad2, repeatLabel } from '../../src/schedule';
+import { MAX_PLAYLIST_ITEMS, MAX_PLAYLIST_NAME, validatePlaylistName } from '../../src/playlists';
+import { KeyboardInput } from '../../src/native/runtime';
 import Prototype from '../../src/Prototype';
 import '../../src/prototype.css';
 import '../../src/native/native.css';
 import { Switch, Collection, LocalHandoff, RemoteControls, fromNAS, toNAS } from "./Player";
-import { Library, Search, match, useFolderPicker } from './Library';
+import { Library, TrackPicker, useFolderPicker } from './Library';
 import { isCallback, finishFolderAccess } from './folderAccess';
 import './style.css';
 
@@ -139,7 +141,32 @@ const actions = {play:'指定曲目或歌单', 'play-current':'播放当前队�
 const planAction = item => item.action === 'pause' ? (item.pauseOnly ? 'pause' : 'stop')
   : item.action === 'play-playlist' ? 'play' : item.action;
 
-function Editor({ item, selection, status, tracks, playlists, save, busy }) {
+function PlaylistEditor({ item, selection, library, save, busy }) {
+  const [name, setName] = useState(item?.name ?? selection?.name ?? '');
+  const [ids, setIds] = useState(item?.ids ?? selection?.ids ?? []);
+  const [sources, setSources] = useState(() => item?.sources ?? (selection?.folder
+    ? [{ folder:selection.folder, query:selection.query.trim() }] : []));
+  const error = validatePlaylistName(name, library.playlists, item?.id);
+  return <form className="fn-playlist-editor" onSubmit={e => {
+    e.preventDefault();
+    if (!error && !busy) save({ op:'save', id:item?.id, revision:item?.revision, name, ids,
+      sources:sources.filter(s => !s.disabled) });
+  }}>
+    <label>歌单名称
+      <KeyboardInput required maxLength={MAX_PLAYLIST_NAME} placeholder="输入歌单名称"
+        value={name} onChange={e => setName(e.target.value)}/>
+    </label>
+    {name && error && <p role="alert">{error}</p>}
+    <TrackPicker library={library} ids={ids} initial={selection} sources={sources} setSources={setSources} onChange={(next, suggestedName) => {
+      setIds(next);
+      if (suggestedName && !name.trim()) setName(suggestedName);
+    }}/>
+    <small>按勾选顺序保存，NAS 管理员共享。</small>
+    <footer><button className="primary" disabled={busy || !!error}>保存歌单</button></footer>
+  </form>;
+}
+
+function Editor({ item, selection, status, library, playlists, save, busy }) {
   const future = status.now + 600000;
   const date = new Date(future).toLocaleDateString('sv-SE', { timeZone: status.zone });
   const [time, setTime] = useState(item ? pad2(item.hour) + ':' + pad2(item.minute) : clock(future, status.zone));
@@ -147,11 +174,8 @@ function Editor({ item, selection, status, tracks, playlists, save, busy }) {
     durationMinutes: '', ...selection, ...(item && { id: item.id, action: planAction(item), playlistName: item.playlistName,
       date: item.date || date, repeat: item.repeat, weekdays: item.weekdays || [1,2,3,4,5],
       ids: item.ids, durationMinutes: item.durationMinutes ?? '' }) });
-  const [query, set] = useState('');
   const patch = value => update(prev => ({ ...prev, ...value }));
-  const toggle = (key, id) => patch({ ...(key === 'ids' && {playlistName:undefined}), [key]: draft[key].includes(id) ? draft[key].filter(i => i !== id) : [...draft[key], id] });
-  const visible = tracks.filter(t => match(t, query)).slice(0, 200);
-  const missing = draft.ids.filter(id => !tracks.some(t => t.id === id));
+  const toggleDay = day => patch({ weekdays: draft.weekdays.includes(day) ? draft.weekdays.filter(i => i !== day) : [...draft.weekdays, day] });
   return <form onSubmit={e => {
     e.preventDefault();
     const [hour, minute] = time.split(':').map(Number);
@@ -164,7 +188,7 @@ function Editor({ item, selection, status, tracks, playlists, save, busy }) {
       </select></label>
     </div>
     {draft.repeat === 'once' && <label>执行日期<input type="date" min={status.date} required value={draft.date} onChange={e => patch({date:e.target.value})}/></label>}
-    {draft.repeat === 'custom' && <div className="week">{[1,2,3,4,5,6,0].map(i => <button type="button" key={i} aria-pressed={draft.weekdays.includes(i)} onClick={() => toggle('weekdays', i)}>{WEEKDAY_LABELS[i].slice(1)}</button>)}</div>}
+    {draft.repeat === 'custom' && <div className="week">{[1,2,3,4,5,6,0].map(i => <button type="button" key={i} aria-pressed={draft.weekdays.includes(i)} onClick={() => toggleDay(i)}>{WEEKDAY_LABELS[i].slice(1)}</button>)}</div>}
     <div className="pair">
       <label>操作<select value={draft.action} onChange={e => patch({action:e.target.value})}>
         {Object.entries(actions).map(([key,label]) => <option key={key} value={key}>{label}</option>)}
@@ -172,28 +196,18 @@ function Editor({ item, selection, status, tracks, playlists, save, busy }) {
       {['play', 'play-current'].includes(draft.action) && <label>播放时长（分钟）<input type="number" min="1" max="1440" placeholder={draft.action === 'play' ? '留空只播一遍' : '留空不限制'} value={draft.durationMinutes} onChange={e => patch({durationMinutes:e.target.value})}/></label>}
     </div>
     {draft.action === 'play' && <>
-      {playlists.length > 0 && <label>从本机歌单选取
+      {playlists.length > 0 && <label>从歌单选取
         <select value="" onChange={e => {
-          const list = playlists.find(p => p.id === e.target.value);
+          const list = playlists.find(p => p.key === e.target.value);
           if (list) patch({ids:list.ids, playlistName:list.name});
         }}>
           <option value="">选择歌单</option>
-          {playlists.map(p => <option key={p.id} disabled={!p.valid} value={p.id}>{p.name} · {p.reason || p.ids.length+' 首'}</option>)}
+          {playlists.map(p => <option key={p.key} disabled={!!p.reason} value={p.key}>{p.name} · {p.source} · {p.reason || p.ids.length+' 首'}</option>)}
         </select>
         <small>保存时复制曲目顺序。歌单中的所有曲目都需来自 NAS 曲库。</small>
       </label>}
       {draft.playlistName && <small>已选来源 · {draft.playlistName}</small>}
-      <div className="spread"><b>按勾选顺序播放 · {draft.ids.length} 首</b>
-        <button type="button" onClick={() => patch({playlistName:undefined, ids:draft.ids.length ? [] : visible.map(t => t.id)})}>{draft.ids.length ? '清空' : '全选当前列表'}</button>
-      </div>
-      <Search query={query} set={set}/>
-      {missing.length > 0 && <button type="button" onClick={() => patch({ playlistName:undefined, ids:draft.ids.filter(id => !missing.includes(id)) })}>移除 {missing.length} 首失效曲目</button>}
-      <div className="options">{visible.map(t => <label key={t.id}>
-        <input type="checkbox" checked={draft.ids.includes(t.id)} onChange={() => toggle('ids', t.id)}/>
-        <span>{t.title}<small>{t.folder}</small></span><b>{draft.ids.includes(t.id) && draft.ids.indexOf(t.id)+1}</b>
-      </label>)}
-      {visible.length === 200 && <small>显示前 200 首，可搜索其他曲目。</small>}
-      {!visible.length && <small>没有匹配的曲目</small>}</div>
+      <TrackPicker library={library} ids={draft.ids} onChange={ids => patch({playlistName:undefined, ids})}/>
       {!status.speaker && <small>还没有选择音箱。请在计划开始前设置蓝牙输出。</small>}
     </>}
     <footer><button className="primary" disabled={busy}>保存并启用</button></footer>
@@ -217,15 +231,21 @@ function App() {
   function changeFolder(value) { setFolder(value); set(''); }
   function open(type, item, selection) { show(type ? { type, item, selection } : null); fail(''); }
   function accept(s) { setStatus(prev => !prev || s.now >= prev.now ? s : prev); }
+  function acceptLibrary(next) {
+    setLibrary(prev => !prev || next.version >= prev.version ? next : prev);
+  }
   useEffect(() => {
     async function poll() {
       try { accept(await api('status')); setOffline(''); } catch (e) { setOffline(e.message); }
     }
     poll();
-    api('library').then(setLibrary).catch(e => fail(e.message));
     const timer = setInterval(poll, 3000);
     return () => clearInterval(timer);
   }, []);
+  useEffect(() => {
+    if (!status || (library && status.libraryVersion <= library.version)) return;
+    api('library').then(acceptLibrary).catch(e => fail(e.message));
+  }, [status, library?.version]);
   async function work(task) {
     lock(true); fail('');
     try { await task(); } catch(e) { fail(e.message); }
@@ -238,9 +258,14 @@ function App() {
     open(null);
   });
   const act = (route, body = {}) => work(async () => { accept(await api(route, body)); open(null); });
+  const savePlaylist = body => work(async () => {
+    acceptLibrary(await api('playlist', body));
+    open(null);
+    select(2);
+  });
   async function refresh() {
     const next = await api('refresh', {});
-    setLibrary(next);
+    acceptLibrary(next);
     return next;
   }
   const picker = useFolderPicker(refresh, changeFolder);
@@ -282,11 +307,13 @@ function App() {
       <LocalHandoff player={player} request={request} done={transfer}/>
       <Collection player={player} busy={busy} refresh={reload} error={offline || error}/>
     </>;
-    const playlists = player.playlists.map(list => {
-      const ids = list.items.map(t => toNAS(t.trackId));
-      const reason = !ids.length ? '空歌单' : ids.length > 500 ? '超过 500 首' :
-        ids.some(id => !available.has(id)) ? '含本机或失效曲目' : '';
-      return {...list, ids, valid: !reason, reason};
+    const playlists = [...library.playlists, ...player.playlists].map(list => {
+      const onNas = !!list.ids;
+      const source = onNas ? 'NAS' : '本机';
+      const ids = list.ids ?? list.items.map(t => toNAS(t.trackId));
+      const reason = !ids.length ? '空歌单' : ids.length > MAX_PLAYLIST_ITEMS ? '超过 500 首' :
+        ids.some(id => !available.has(id)) ? (onNas ? '含失效曲目' : '含本机或失效曲目') : '';
+      return {...list, ids, onNas, source, key:source + list.id, reason};
     });
     const eligible = player.queue.map(t=>toNAS(t.id)).filter(id=>available.has(id));
     const selected = toNAS(player.current?.id);
@@ -341,13 +368,22 @@ function App() {
         </>}
         {tab === 1 && <Library library={library} picker={picker} folder={folder} changeFolder={changeFolder}
           query={query} search={set} busy={busy} reload={reload} local={local} play={play}
+          createPlaylist={selection => open('新建歌单', undefined, selection)}
           plan={selection => open('新建计划', undefined, selection)}/>}
         {tab === 2 && <>
-          <small>可从本机歌单发起后台播放。仅支持 NAS 曲目，不会上传本机文件。</small>
-          {!playlists.length && <div className="empty"><Playlist/><h3>还没有歌单</h3><small>在本机播放的媒体库里创建歌单。</small></div>}
-          {playlists.map(list => <article key={list.id} className="spread"><Playlist/>
-            <div className="details">{list.name}<small>{list.reason || list.ids.length+' 首'}</small></div>
-            <button aria-label={'播放歌单 '+list.name} disabled={busy || !list.valid} onClick={() => play({ids:list.ids})}><Play weight="fill"/></button>
+          <div className="spread"><small>NAS 歌单由管理员共享，本机歌单仅保存在此浏览器。</small>
+            <button className="primary" disabled={busy} onClick={() => open('新建歌单')}><Plus weight="bold"/>新建歌单</button>
+          </div>
+          {!playlists.length && <div className="empty"><Playlist/><h3>还没有歌单</h3><small>从 NAS 曲库选择文件夹或逐首添加。</small></div>}
+          {playlists.map(list => <article key={list.key} className="spread"><Playlist/>
+            <div className="details">{list.name}<small>{list.source} · {list.reason || list.ids.length+' 首'}
+              {!!list.sources?.length && (list.ids.length >= MAX_PLAYLIST_ITEMS ? ' · 同步已满' : ' · 自动同步')}</small></div>
+            {list.onNas && <>
+              <button title="编辑歌单" aria-label={'编辑歌单 '+list.name} disabled={busy} onClick={() => open('编辑歌单',list)}><PencilSimple/></button>
+              <button title="删除歌单" aria-label={'删除歌单 '+list.name} disabled={busy} onClick={() => open('删除歌单',list)}><Trash/></button>
+              <button title="本机播放" aria-label={'本机播放歌单 '+list.name} disabled={busy || !!list.reason} onClick={() => local(list.ids[0],list.ids)}><Headphones/></button>
+            </>}
+            <button title="NAS 播放" aria-label={'播放歌单 '+list.name} disabled={busy || !!list.reason} onClick={() => play({ids:list.ids})}><Play weight="fill"/></button>
           </article>)}
         </>}
         {tab === 3 && <>
@@ -360,7 +396,10 @@ function App() {
       {modal.type === '蓝牙输出' ? <Output status={status} saving={busy} save={saveOutput} sampleTrack={available.get(selected) ?? tracks[0]}/>
         : modal.type === '删除计划' ? <><p>删除 {pad2(modal.item.hour)}:{pad2(modal.item.minute)} 的计划？音乐文件会保留。</p>
           <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => act('plan',{ op:'delete', id:modal.item.id })}>确认删除</button></footer></>
-        : <Editor playlists={playlists} selection={modal.selection} item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}
+        : modal.type === '删除歌单' ? <><p>删除 NAS 歌单「{modal.item.name}」？音乐文件、当前队列和已保存的播放计划都会保留。</p>
+          <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => savePlaylist({ op:'delete', id:modal.item.id, revision:modal.item.revision })}>确认删除</button></footer></>
+        : modal.type === '新建歌单' || modal.type === '编辑歌单' ? <PlaylistEditor item={modal.item} selection={modal.selection} library={library} save={savePlaylist} busy={busy}/>
+        : <Editor playlists={playlists} selection={modal.selection} item={modal.item} status={status} library={library} busy={busy} save={body => act('plan',body)}/>}
     </Modal>}
     </main></div>
     </>;

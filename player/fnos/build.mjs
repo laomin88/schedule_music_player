@@ -16,7 +16,8 @@ for (const event of ['install', 'upgrade', 'uninstall', 'config']) {
   }
 }
 for (const file of [
-  'fnos/server.mjs', 'fnos/folders.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'fnos/media.mjs', 'src/schedule.ts',
+  'fnos/server.mjs', 'fnos/folders.mjs', 'fnos/ui/folders.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'fnos/media.mjs',
+  'src/schedule.ts', 'src/playlists.ts',
   'server/share.ts', 'src/share/resolver.ts', 'src/share/platforms.json', 'src/share/parsing.ts', 'src/share/extractors.ts',
 ]) {
   cpSync(resolve(dir, '..', file), resolve(app, file));

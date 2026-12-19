@@ -19,7 +19,7 @@ export const PLAYLIST_STORE_VERSION = 1;
 export const LEGACY_PLAYLIST_STORE_KEY = "tingyu.playlists.v1";
 export const MAX_PLAYLIST_NAME = 60;
 
-const MAX_PLAYLIST_ITEMS = 500;
+export const MAX_PLAYLIST_ITEMS = 500;
 const MAX_ITEM_TITLE = 120;
 const MAX_TRACK_TITLE = 200;
 const MAX_ARTIST = 120;

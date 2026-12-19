@@ -45,6 +45,51 @@ test('音乐目录忽略符号链接、隐藏文件及非媒体，刷新后 ID �
   assert.equal([...files.values()][0].title, '一首歌');
 });
 
+test('旧配置可新建 NAS 歌单，重启后保留顺序，编辑和删除不改变已保存的计划', t => {
+  const { engine, reload } = fixture(t, {});
+  const { playlists, ...legacy } = engine.data;
+  writeFileSync(engine.path, JSON.stringify(legacy));
+  const upgraded = reload();
+  assert.deepEqual(upgraded.data.playlists, []);
+  upgraded.files.set('track-b', { title:'星光' });
+  const ids = ['track-b', 'track-a'];
+  upgraded.editPlaylist({op:'save', name:'  夜曲  ', ids});
+  const restored = reload();
+  assert.deepEqual(restored.data.speaker, speaker);
+  const [list] = restored.data.playlists;
+  assert.equal(list.name, '夜曲');
+  assert.deepEqual(list.ids, ids);
+  assert.throws(() => restored.editPlaylist({...list, op:'save'}), /有效/);
+  restored.files = upgraded.files;
+  restored.edit({...item, ids:list.ids, playlistName:list.name}, time(0));
+  restored.editPlaylist({...list, op:'save', name:'晚安', ids:['track-a']});
+  const [changed] = restored.data.playlists;
+  assert.equal(changed.id, list.id);
+  assert.equal(changed.name, '晚安');
+  assert.throws(() => restored.editPlaylist({...list, op:'save'}), /已更改/);
+  assert.throws(() => restored.editPlaylist({...list, op:'delete'}), /已更改/);
+  restored.editPlaylist({...changed, op:'delete'});
+  assert.throws(() => restored.editPlaylist({...changed, op:'save'}), /删除/);
+  const { data } = reload();
+  assert.deepEqual(data.playlists, []);
+  assert.equal(data.schedules[0].playlistName, '夜曲');
+  assert.deepEqual(data.schedules[0].ids, ids);
+});
+
+test('NAS 歌单允许先建空歌单，拒绝重名、无效或重复曲目，最多 500 首', t => {
+  const { engine, reload } = fixture(t, {});
+  const create = (name, ids = []) => engine.editPlaylist({op:'save', name, ids});
+  create('收藏');
+  for (const name of [' ', ' 收藏 ', '长'.repeat(61), 42]) assert.throws(() => create(name));
+  const ids = Array.from({length:501}, (_,i) => 'track-' + i);
+  for (const id of ids) engine.files.set(id, {title:id});
+  for (const bad of [ids, null, 'track-a', ['track-a','track-a'], ['file:///song'], ['https://example.com/song']]) {
+    assert.throws(() => create('新歌', bad), /有效/);
+  }
+  create('新歌', ids.slice(0,500));
+  assert.deepEqual(reload().data.playlists.map(list => list.ids.length), [0, 500]);
+});
+
 test('无浏览器时服务重启后按计划播放，单次停用，重复计划当天不重播', async t => {
   const out = [];
   const { engine, reload } = fixture(t, { connect: async addr => assert.equal(addr, speaker.address),
@@ -153,6 +198,16 @@ test('网关仅限管理员，私有文件不可访问，跨站请求拒绝，�
   assert.equal(library.tracks.length,1);
   const [{ id, path }] = library.tracks;
   assert.equal(path,undefined);
+  const playlist = { op:'save', name:'我的歌单', ids:[id], path:music };
+  assert.equal((await post('playlist',playlist,{'X-Trim-Isadmin':'false'})).status,403);
+  assert.equal((await post('playlist',playlist,{'Sec-Fetch-Site':'cross-site'})).status,403);
+  const saved = await (await post('playlist',playlist)).json();
+  assert.equal(saved.playlists.length,1);
+  assert.equal(saved.playlists[0].path,undefined);
+  assert.deepEqual(saved.playlists[0].ids,[id]);
+  const another = await fetch(base+'library',{headers:{...headers,'X-Trim-Userid':'1001'}});
+  assert.deepEqual((await another.json()).playlists,saved.playlists);
+  assert.deepEqual((await (await post('refresh',{})).json()).playlists,saved.playlists);
   assert.equal((await post('sample',{id})).status,200);
   assert.equal(sample,'测试音频');
   assert.equal((await post('plan',{...item,ids:[id],repeat:'daily'})).status,200);
