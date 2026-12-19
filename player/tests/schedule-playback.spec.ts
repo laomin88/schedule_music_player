@@ -1,3 +1,4 @@
+import { openCatalog, tideId, gardenId } from "./media-fixture";
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import {
   SCHEDULE_STORE_KEY,
@@ -61,7 +62,7 @@ async function openPlayer(
   );
   const page = await context.newPage();
   await page.clock.setFixedTime(START);
-  await page.goto("/");
+  await openCatalog(page);
   return page;
 }
 
@@ -88,10 +89,10 @@ async function readStore(page: Page) {
   );
 }
 
-/** 先做一次真实用户播放/暂停，既确认初始停在 92s，也满足后续自动播放的媒体手势要求。 */
+/** 先做一次真实用户播放/暂停，满足后续自动播放的媒体手势要求。 */
 async function primeGesture(page: Page) {
   await page.getByTestId("play-toggle").click();
-  await expect.poll(() => position(page)).toBeGreaterThan(92.2);
+  await expect.poll(() => position(page)).toBeGreaterThan(0.2);
   await page.getByTestId("play-toggle").click();
   await expect.poll(() => paused(page)).toBe(true);
 }
@@ -145,7 +146,7 @@ test("指定切到潮汐，一分钟限时结束后暂停并保留每日重复",
       hour: 8,
       minute: 1,
       action: "play-track",
-      target: { kind: "track", trackId: "demo-tide", trackTitle: "潮汐" },
+      target: { kind: "track", trackId: tideId, trackTitle: "潮汐" },
       durationMinutes: 1,
     }),
   ]);
@@ -189,7 +190,7 @@ test("多个播放同刻到点，只执行最近编辑的计划", async ({ conte
       hour: 8,
       minute: 1,
       action: "play-track",
-      target: { kind: "track", trackId: "demo-garden", trackTitle: "林间来信" },
+      target: { kind: "track", trackId: gardenId, trackTitle: "林间来信" },
       updatedAt: EARLY + 5 * 60_000,
     }),
     plan({
@@ -197,7 +198,7 @@ test("多个播放同刻到点，只执行最近编辑的计划", async ({ conte
       hour: 8,
       minute: 1,
       action: "play-track",
-      target: { kind: "track", trackId: "demo-tide", trackTitle: "潮汐" },
+      target: { kind: "track", trackId: tideId, trackTitle: "潮汐" },
       updatedAt: EARLY + 10 * 60_000,
     }),
   ]);
@@ -219,7 +220,7 @@ test("同一分钟多次可见性与刷新都不重播已消费的计划", async
       hour: 8,
       minute: 1,
       action: "play-track",
-      target: { kind: "track", trackId: "demo-garden", trackTitle: "林间来信" },
+      target: { kind: "track", trackId: gardenId, trackTitle: "林间来信" },
     }),
   ]);
   await primeGesture(page);
@@ -248,7 +249,7 @@ test("错过超过六十秒的计划只被消费，不补播", async ({ context 
       hour: 8,
       minute: 1,
       action: "play-track",
-      target: { kind: "track", trackId: "demo-tide", trackTitle: "潮汐" },
+      target: { kind: "track", trackId: tideId, trackTitle: "潮汐" },
     }),
   ]);
 
@@ -268,7 +269,7 @@ test("目标曲目缺失时不误播并提示重选", async ({ context }) => {
       hour: 8,
       minute: 1,
       action: "play-track",
-      target: { kind: "track", trackId: "demo-removed", trackTitle: "旧曲目" },
+      target: { kind: "track", trackId: "demo-evening", trackTitle: "旧曲目" },
       durationMinutes: 5,
     }),
   ]);
@@ -288,8 +289,8 @@ test("歌单调度跳过首个失效条目，从首个有效曲目开始播放",
     [
       makePlaylist("pl-morning", "晨间", [
         { trackId: "", title: "已失效的本地音频" },
-        { trackId: "demo-tide", title: "潮汐" },
-        { trackId: "demo-garden", title: "林间来信" },
+        { trackId: tideId, title: "潮汐" },
+        { trackId: gardenId, title: "林间来信" },
       ]),
     ],
   );
@@ -314,8 +315,8 @@ test("歌单自然切歌后播放限时继续生效", async ({ context }) => {
     null,
     [
       makePlaylist("pl-morning", "晨间", [
-        { trackId: "demo-tide", title: "潮汐" },
-        { trackId: "demo-garden", title: "林间来信" },
+        { trackId: tideId, title: "潮汐" },
+        { trackId: gardenId, title: "林间来信" },
       ]),
     ],
   );
@@ -360,7 +361,7 @@ test("歌单全部失效时不打断正在播放的曲目", async ({ context }) 
   );
 
   await page.getByTestId("play-toggle").click(); // 本来就有一首曲目在播
-  await expect.poll(() => position(page)).toBeGreaterThan(92.2);
+  await expect.poll(() => position(page)).toBeGreaterThan(0.2);
   await tickAt(page, clock(8, 1));
   await expect(page.getByRole("status").first()).toContainText("无可播放曲目");
   await expect(page.getByTestId("track-title")).toContainText("晚风现场");
@@ -388,11 +389,11 @@ test("同刻暂停优先于播放歌单", async ({ context }) => {
       ),
     ],
     null,
-    [makePlaylist("pl-morning", "晨间", [{ trackId: "demo-tide", title: "潮汐" }])],
+    [makePlaylist("pl-morning", "晨间", [{ trackId: tideId, title: "潮汐" }])],
   );
 
   await page.getByTestId("play-toggle").click();
-  await expect.poll(() => position(page)).toBeGreaterThan(92.2);
+  await expect.poll(() => position(page)).toBeGreaterThan(0.2);
   await tickAt(page, clock(8, 1));
   await expect.poll(() => paused(page)).toBe(true);
   await expect(page.getByTestId("track-title")).toContainText("晚风现场");
@@ -425,7 +426,7 @@ test("自动播放被拦截时不显示成功且不残留限时", async ({ conte
       ),
     ],
     null,
-    [makePlaylist("pl-morning", "晨间", [{ trackId: "demo-tide", title: "潮汐" }])],
+    [makePlaylist("pl-morning", "晨间", [{ trackId: tideId, title: "潮汐" }])],
   );
 
   await tickAt(page, clock(8, 1));

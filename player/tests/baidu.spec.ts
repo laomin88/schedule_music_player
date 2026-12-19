@@ -1,12 +1,11 @@
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { mediaFile } from "./media-fixture";
 
 /**
  * 百度网盘接入的浏览器验收（只维护本测试文件）。
  *
  * 所有 /api/baidu/* 都通过 context.route 在浏览器层模拟，绝不访问真实百度；
- * 媒体地址被映射到仓库内置的真实音视频（public/assets/player），因此播放、
+ * 媒体地址被映射到临时生成的测试音视频，因此播放、
  * 拖动、画面切换与 Range 请求都是真实媒体行为。模拟数据只存在于本文件。
  *
  * Mock 纪律：
@@ -15,10 +14,6 @@ import { fileURLToPath } from "node:url";
  *   （/api/baidu/api/baidu/status）一律 404；
  * - 媒体转发保留 Range 头，验证真实拖动/元数据管线。
  */
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const playerRoot = path.resolve(here, "..");
-const TIDE_FILE = path.join(playerRoot, "public/assets/player/tide.m4a");
 
 const SESSION = "sess-baidu-accept-0123456789";
 const NEW_SESSION = "sess-baidu-reauth-9876543210";
@@ -323,8 +318,8 @@ async function installBaiduMock(context: BrowserContext, state: BaiduMockState) 
       if (!file) {
         return route.fulfill({ status: 404, json: { error: "网盘文件不存在或已被移除。" } });
       }
-      // 转发到同源内置静态媒体，保留 Range，使拖动/metadata 走真实媒体管线。
-      const assetUrl = new URL(`/assets/player/${file}`, PAGE_ORIGIN).toString();
+      // 转发到同源测试媒体，保留 Range，使拖动/metadata 走真实媒体管线。
+      const assetUrl = new URL(`/${mediaFile(file)}`, PAGE_ORIGIN).toString();
       const upstream = await route.fetch({
         url: assetUrl,
         headers: range ? { Range: range } : undefined,
@@ -427,7 +422,7 @@ async function openQueueCount(page: Page): Promise<number> {
   await page.getByRole("button", { name: "播放队列" }).first().click();
   const queue = page.locator(".ty-queue-list");
   await expect(queue).toBeVisible();
-  const count = await queue.locator("li").count();
+  const count = await queue.locator(".ty-queue-row").count();
   await dismissSheets(page);
   return count;
 }
@@ -530,7 +525,7 @@ test("未配置百度应用时给出唯一中文配置提示且不破坏面板",
   const devAuth = page.locator("details.ty-dev-auth").first();
   await expect(devAuth).toBeVisible();
   const expanded = await devAuth.evaluate((el) => (el as HTMLDetailsElement).open);
-  // 详情内还嵌有「内置演示曲目」details，只点自己的直接 summary。
+  // 打开开发者授权说明。
   if (!expanded) await devAuth.locator("summary").first().click();
 
   const panel = page.locator(".ty-add-panel").first();
@@ -580,7 +575,7 @@ test("重复选择同一网盘媒体只入队一次", async ({ context, page }) 
 
   const queue = await openQueue(page);
   await expect(queue.locator("li", { hasText: AUDIO_NAME })).toHaveCount(1);
-  await expect(queue.locator("li")).toHaveCount(initialCount + 1);
+  await expect(queue.locator(".ty-queue-row")).toHaveCount(initialCount + 1);
 });
 
 test("多授权根可切换：根列表返回、各根目录内容与媒体互不串扰", async ({ context, page }) => {
@@ -664,8 +659,8 @@ test("目录 401 清理旧网盘数据，重新连接后可再次浏览与播放
   await dismissSheets(page);
   const queueAfter401 = await openQueue(page);
   await expect(queueAfter401.locator("li", { hasText: AUDIO_NAME })).toHaveCount(0);
-  // 内置演示等非网盘曲目保留。
-  await expect(queueAfter401.locator("li")).toHaveCount(initialCount);
+  // 非网盘曲目保留。
+  await expect(queueAfter401.locator(".ty-queue-row")).toHaveCount(initialCount);
   await dismissSheets(page);
 
   // 重新连接：重新打开网盘面板，login 被请求；mock 状态恢复后轮询回到已连接态。
@@ -684,7 +679,7 @@ test("目录 401 清理旧网盘数据，重新连接后可再次浏览与播放
 
   const queueFinal = await openQueue(page);
   await expect(queueFinal.locator("li", { hasText: AUDIO_NAME })).toHaveCount(1);
-  await expect(queueFinal.locator("li")).toHaveCount(initialCount + 1);
+  await expect(queueFinal.locator(".ty-queue-row")).toHaveCount(initialCount + 1);
   await dismissSheets(page);
 });
 
@@ -714,7 +709,7 @@ test("授权会话轮换（原连接失效后重连）清理旧会话曲目，�
   await dismissSheets(page);
   const queueAfterRotate = await openQueue(page);
   await expect(queueAfterRotate.locator("li", { hasText: AUDIO_NAME })).toHaveCount(0);
-  await expect(queueAfterRotate.locator("li")).toHaveCount(initialCount);
+  await expect(queueAfterRotate.locator(".ty-queue-row")).toHaveCount(initialCount);
   await dismissSheets(page);
 
   // 新会话下重新打开面板（可能已停留在子目录）并播放同一文件：URL 必须携带新 sessionId。
@@ -727,7 +722,7 @@ test("授权会话轮换（原连接失效后重连）清理旧会话曲目，�
 
   const queueFinal = await openQueue(page);
   await expect(queueFinal.locator("li", { hasText: AUDIO_NAME })).toHaveCount(1);
-  await expect(queueFinal.locator("li")).toHaveCount(initialCount + 1);
+  await expect(queueFinal.locator(".ty-queue-row")).toHaveCount(initialCount + 1);
 });
 
 test("mock 严格匹配同源完整路径：重复 /api/baidu 前缀返回 404", async ({ context, page }) => {
@@ -758,11 +753,11 @@ test("本地文件与 HTTP 直链在网盘之外仍可添加并真实播放", as
   test.setTimeout(60_000);
   await page.goto("/");
 
-  // 本地文件：直接使用仓库内置 m4a。
+  // 本地文件：使用临时生成的 m4a。
   await page.getByRole("button", { name: "打开媒体库" }).click();
   await expect(page.getByTestId("bottom-sheet").first()).toBeVisible();
   await page.getByRole("button", { name: /本地文件/ }).first().click();
-  await page.locator('input[type="file"]').setInputFiles(TIDE_FILE);
+  await page.locator('input[type="file"]').setInputFiles(mediaFile("tide.m4a"));
 
   const title = page.getByTestId("track-title");
   await expect(title).toHaveText("tide");
@@ -770,11 +765,11 @@ test("本地文件与 HTTP 直链在网盘之外仍可添加并真实播放", as
   await ensurePlaying(page);
   await expect.poll(() => video.evaluate((el) => el.currentTime)).toBeGreaterThan(0);
 
-  // HTTP 直链：指向同源内置音频，验证直链入口。
+  // HTTP 直链：指向同源测试音频，验证直链入口。
   await page.getByRole("button", { name: "打开媒体库" }).click();
   await page.getByRole("button", { name: /添加资源/ }).first().click();
   await page.getByRole("button", { name: /HTTP 链接/ }).click();
-  await page.getByLabel("音视频直链").fill(`${BASE_URL}/assets/player/garden.m4a`);
+  await page.getByLabel("音视频直链").fill(`${BASE_URL}/${mediaFile("garden.m4a")}`);
   await page.getByRole("button", { name: /添加并播放/ }).click();
 
   await expect(title).toHaveText("garden");
@@ -783,18 +778,35 @@ test("本地文件与 HTTP 直链在网盘之外仍可添加并真实播放", as
   await expect.poll(() => video.evaluate((el) => el.currentTime)).toBeGreaterThan(0);
 });
 
-test("没有 /api/baidu 时默认内置演示仍可播放并拖动", async ({ page }) => {
-  // 不安装任何 /api/baidu 模拟：默认 Vite 环境无该 API，原功能必须不受影响。
+test("空库无预置媒体，添加后可播放和拖动，移除最后一首后恢复空库", async ({ page }) => {
+  const mediaRequests: string[] = [];
+  page.on("request", (request) => {
+    if (request.resourceType() === "media") mediaRequests.push(request.url());
+  });
   await page.goto("/");
   const title = page.getByTestId("track-title");
-  await expect(title).toHaveText("晚风现场");
-
   const video = page.locator("video.ty-shared-media");
-  await expect(video).toHaveAttribute("src", /\/assets\/player\/evening\.mp4/);
+  await expect(title).toHaveText("还没有曲目");
+  await expect(video).not.toHaveAttribute("src");
+  await expect(page.locator(".ty-heart")).toHaveCount(0);
+  await expect(page.getByLabel("下一首")).toBeDisabled();
+  await expect(page.locator(".ty-time-total")).toHaveText("00:00");
+  await page.getByTestId("play-toggle").click();
+  await expect(page.getByRole("dialog", { name: "添加音视频" })).toBeVisible();
+  expect(mediaRequests).toEqual([]);
+  await page.locator('input[type="file"]').setInputFiles(mediaFile("video.mp4"));
+  await expect(title).toHaveText("video");
   await ensurePlaying(page);
-
   await seekProgress(page, 0.6);
-  await expect
-    .poll(() => video.evaluate((el) => el.currentTime), { timeout: 10_000 })
-    .toBeGreaterThan(110);
+  await expect.poll(() => video.evaluate((el: HTMLVideoElement) => el.currentTime)).toBeGreaterThan(110);
+  await page.locator(".ty-heart").click();
+  await page.getByRole("button", { name: "打开媒体库" }).click();
+  await page.getByRole("button", { name: "移除 video" }).click();
+  await expect(page.getByText("全部 0", { exact: true })).toBeVisible();
+  await expect(page.getByText("收藏 0", { exact: true })).toBeVisible();
+  await expect(title).toHaveText("还没有曲目");
+  await expect(video).not.toHaveAttribute("src");
+  await expect(page.locator(".ty-time-current")).toHaveText("00:00");
+  await expect(page.locator(".ty-time-total")).toHaveText("00:00");
+  await expect(page.getByRole("alert")).toHaveCount(0);
 });

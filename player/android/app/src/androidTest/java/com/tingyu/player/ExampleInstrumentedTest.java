@@ -2,6 +2,7 @@ package com.tingyu.player;
 
 import static org.junit.Assert.assertEquals;
 import static org.junit.Assert.assertTrue;
+import static org.junit.Assert.assertFalse;
 
 import android.content.Context;
 import android.content.res.AssetManager;
@@ -16,7 +17,7 @@ import java.io.IOException;
 import java.io.InputStream;
 
 /**
- * 原生包冒烟测试：确认 applicationId 与内置 Web 资源、示例媒体已正确打包。
+ * 原生包冒烟测试：确认 applicationId 与 Web 资源已正确打包，且不包含示例媒体。
  *
  * 在连接的设备或模拟器上通过 {@code ./gradlew connectedAndroidTest} 运行。
  */
@@ -35,10 +36,11 @@ public class ExampleInstrumentedTest {
     }
 
     @Test
-    public void sampleMediaExists() throws Exception {
-        assertTrue("示例音频 tide.m4a 应存在", assetExists("public/assets/player/tide.m4a"));
-        assertTrue("示例音频 garden.m4a 应存在", assetExists("public/assets/player/garden.m4a"));
-        assertTrue("示例视频 evening.mp4 应存在", assetExists("public/assets/player/evening.mp4"));
+    public void noBundledMedia() throws IOException {
+        AssetManager assets = InstrumentationRegistry.getInstrumentation().getTargetContext().getAssets();
+        for (String file : assets.list("public/assets/player")) {
+            assertFalse(file, file.matches("(?i).*\\.(mp3|m4a|mp4|wav|webm|ogg|mov|flac)$"));
+        }
     }
 
     private boolean assetExists(String assetPath) {

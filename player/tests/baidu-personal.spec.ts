@@ -1,7 +1,7 @@
 import { expect, test, type BrowserContext, type Page } from "@playwright/test";
 import fs from "node:fs";
 import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { mediaFile } from "./media-fixture";
 
 /**
  * 自用听歌的两种百度网盘方案（B / C）浏览器验收。
@@ -19,12 +19,6 @@ import { fileURLToPath } from "node:url";
  * - 媒体转发保留 Range/HEAD，播放与拖动走真实媒体管线；
  * - C 用例不安装任何 bdpan mock，用 404 + 记录证明没有 /api 依赖。
  */
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const playerRoot = path.resolve(here, "..");
-const PLAYER_ASSETS = path.join(playerRoot, "public/assets/player");
-const TIDE_FILE = path.join(PLAYER_ASSETS, "tide.m4a");
-const GARDEN_FILE = path.join(PLAYER_ASSETS, "garden.m4a");
 
 // 与 playwright.config.ts 的 MOBILE_RUNTIME_TEST_PORT 保持一致。
 const BASE_URL = process.env.MOBILE_RUNTIME_TEST_PORT
@@ -241,13 +235,13 @@ async function installBdpanMock(context: BrowserContext, state: BdpanState): Pro
       if (!file) {
         return route.fulfill({ status: 404, json: { error: "网盘文件不存在或已被移除。" } });
       }
-      const assetUrl = new URL(`/assets/player/${file}`, PAGE_ORIGIN).toString();
+      const assetUrl = new URL(`/${mediaFile(file)}`, PAGE_ORIGIN).toString();
       const upstream = await route.fetch({
         url: assetUrl,
         method: request.method(),
         headers: range ? { Range: range } : undefined,
       });
-      // 原样转发同源内置媒体，保留 Range / HEAD 语义。
+      // 原样转发同源测试媒体，保留 Range / HEAD 语义。
       return route.fulfill({ response: upstream });
     }
 
@@ -327,10 +321,10 @@ function writeSyncTree(root: string) {
   const nestedTwo = path.join(root, "专辑二");
   fs.mkdirSync(nestedOne, { recursive: true });
   fs.mkdirSync(nestedTwo, { recursive: true });
-  fs.copyFileSync(TIDE_FILE, path.join(root, "tide.m4a"));
-  fs.copyFileSync(GARDEN_FILE, path.join(nestedOne, "garden.m4a"));
+  fs.copyFileSync(mediaFile("tide.m4a"), path.join(root, "tide.m4a"));
+  fs.copyFileSync(mediaFile("garden.m4a"), path.join(nestedOne, "garden.m4a"));
   // 与根目录同名、相对路径不同：必须作为不同条目保留。
-  fs.copyFileSync(TIDE_FILE, path.join(nestedTwo, "tide.m4a"));
+  fs.copyFileSync(mediaFile("tide.m4a"), path.join(nestedTwo, "tide.m4a"));
   fs.writeFileSync(path.join(root, "说明.txt"), "非媒体文件，不应入队。");
   fs.writeFileSync(path.join(nestedTwo, "封面.jpg"), Buffer.from([0xff, 0xd8, 0xff, 0xd9]));
 }
@@ -374,7 +368,7 @@ async function queueItems(page: Page) {
   await page.getByRole("button", { name: "播放队列" }).first().click();
   const queue = page.locator(".ty-queue-list");
   await expect(queue).toBeVisible();
-  return queue.locator("li");
+  return queue.locator(".ty-queue-row");
 }
 
 async function queueCount(page: Page): Promise<number> {

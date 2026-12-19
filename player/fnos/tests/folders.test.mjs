@@ -63,14 +63,14 @@ test('同名授权目录可区分，文件夹包含嵌套作品，排除相似�
   const deeper = make('A/Music/Pop/Sub','d.m4a');
   make('A/Music/Pop2','e.m4a');
   const empty = make('空目录');
-  const {files,folders} = await scan([first,second,deeper,empty],'demo');
+  const {files,folders} = await scan([first,second,deeper,empty]);
   const tracks = [...files.values()];
   const options = folderOptions({folders,tracks});
   const byLabel = label => options.find(o=>o.label===label);
   assert.equal(byLabel('Music').count,4);
   assert.equal(byLabel('Music (2)').count,1);
   assert.equal(byLabel('空目录').count,0);
-  assert.equal(byLabel('听屿内置').count,1);
+  assert.equal(tracks.length,5);
   const pop = byLabel('Music/Pop');
   assert.equal(pop.count,2);
   assert.deepEqual(tracks.filter(t=>inside(t,pop)).map(t=>t.title),['c','d']);
@@ -81,7 +81,6 @@ test('刷新仅从飞牛重新读取授权，忽略前端路径，及时移除�
   const shared = make('共享');
   const newRoot = make('新目录','新歌.mp3');
   const other = make('私人','其他.mp3');
-  writeFileSync(join(home,'tide.m4a'),'tide');
   let grants=[];
   const {server,shutdown}=await application({home,data:home,directories:nasDirectories({
     TRIM_DATA_SHARE_PATHS:shared,
@@ -93,14 +92,14 @@ test('刷新仅从飞牛重新读取授权，忽略前端路径，及时移除�
   const headers={'X-Trim-Userid':'1','X-Trim-Isadmin':'true','Content-Type':'application/json','X-Tingyu':'1'};
   const refresh=async()=> (await fetch(base+'refresh',{method:'POST',headers,
     body:JSON.stringify({paths:[other],roots:[other]})})).json();
-  assert.equal((await refresh()).tracks.length,1);
+  assert.equal((await refresh()).tracks.length,0);
   grants=[newRoot];
   const library=await refresh();
-  assert.equal(library.tracks.length,2);
-  assert.equal(library.tracks[1].title,'新歌');
+  assert.equal(library.tracks.length,1);
+  assert.equal(library.tracks[0].title,'新歌');
   assert.equal(JSON.stringify(library).includes(home),false);
   assert.equal(library.folders[1].name,'新目录');
   grants=[];
-  assert.equal((await refresh()).tracks.length,1);
-  assert.equal((await fetch(base+'media/'+library.tracks[1].id,{headers})).status,404);
+  assert.equal((await refresh()).tracks.length,0);
+  assert.equal((await fetch(base+'media/'+library.tracks[0].id,{headers})).status,404);
 });

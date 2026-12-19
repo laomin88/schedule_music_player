@@ -1,5 +1,5 @@
 import { expect, test, type Page } from "@playwright/test";
-import { fileURLToPath } from "node:url";
+import { mediaFile } from "./media-fixture";
 
 const note = "https://www.xiaohongshu.com/explore/abcdef0123456789abcdef01";
 const title = "听力练习";
@@ -34,7 +34,7 @@ test("小红书分享文案可重试，下载去重，刷新后可离线播放�
     return route.fulfill({
       contentType: "application/octet-stream",
       headers: { "X-Media-Type": "audio/mp4" },
-      path: fileURLToPath(new URL("../public/assets/player/tide.m4a", import.meta.url)),
+      path: mediaFile("audio.m4a"),
     });
   });
 

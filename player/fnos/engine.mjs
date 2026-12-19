@@ -6,20 +6,20 @@ import { isPlayAction, collectDue, draftToSchedule, localDateKey, nextOccurrence
 import { mediaType } from './media.mjs';
 import * as bluetooth from './audio.mjs';
 
-export async function scan(roots, demo) {
-  const files = new Map([['demo-tide', { id: 'demo-tide', title: '潮汐', folder: '听屿内置', path: demo }]]);
+export async function scan(roots) {
+  const files = new Map();
   const warnings = [];
   const visited = new Set();
   const folders = [];
   const names = new Set();
   async function visit(dir, root, source) {
-    if (visited.has(dir) || files.size > 5000) return;
+    if (visited.has(dir) || files.size >= 5000) return;
     visited.add(dir);
     try {
       const entries = await readdir(dir, { withFileTypes: true });
       entries.sort((a,b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
       for (const entry of entries) {
-        if (files.size > 5000) break;
+        if (files.size >= 5000) break;
         if (entry.name.startsWith('.') || entry.name.startsWith('@') || entry.isSymbolicLink()) continue;
         const path = join(dir, entry.name);
         if (entry.isDirectory()) await visit(path, root, source);
@@ -42,7 +42,7 @@ export async function scan(roots, demo) {
       await visit(root, root, source);
     }
   }
-  if (files.size > 5000) warnings.push('仅加载前 5000 个媒体文件，请缩小授权目录。');
+  if (files.size >= 5000) warnings.push('仅加载前 5000 个媒体文件，请缩小授权目录。');
   return { files, folders, warnings: warnings.slice(0, 4) };
 }
 

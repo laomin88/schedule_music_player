@@ -1,20 +1,15 @@
 import { expect, test, type Locator, type Page } from "@playwright/test";
-import path from "node:path";
-import { fileURLToPath } from "node:url";
+import { mediaFile, openCatalog, tideId, gardenId } from "./media-fixture";
 import { isPersistablePlaylistUrl, toPersistedTrack } from "../src/playlists";
 import { SCHEDULE_STORE_KEY, localDateKey, type PlaySchedule } from "../src/schedule";
 
 /**
  * 自定义歌单的浏览器验收（统一主键 `ty-playlists-v1`）。
  *
- * 全部状态都发生在本机：歌单写入主线的 `ty-playlists-v1`；HTTP 直链复用仓库
- * 内置媒体（同源地址），因此播放、刷新恢复、旧数据导入与损坏存储都能真实验证，
+ * 全部状态都发生在本机：歌单写入主线的 `ty-playlists-v1`；HTTP 直链使用
+ * 临时生成的同源测试媒体，因此播放、刷新恢复、旧数据导入与损坏存储都能真实验证，
  * 不会访问外部服务。
  */
-
-const here = path.dirname(fileURLToPath(import.meta.url));
-const playerRoot = path.resolve(here, "..");
-const TIDE_FILE = path.join(playerRoot, "public/assets/player/tide.m4a");
 
 const PORT = process.env.MOBILE_RUNTIME_TEST_PORT ?? "4174";
 const BASE_URL = `http://127.0.0.1:${PORT}`;
@@ -174,7 +169,7 @@ async function primeGesture(page: Page) {
   await page.getByTestId("play-toggle").click();
   await expect
     .poll(() => page.locator("video").evaluate((el) => (el as HTMLVideoElement).currentTime))
-    .toBeGreaterThan(92.2);
+    .toBeGreaterThan(0.2);
   await page.getByTestId("play-toggle").click();
   await expect
     .poll(() => page.locator("video").evaluate((el) => (el as HTMLVideoElement).paused))
@@ -213,7 +208,8 @@ test("歌单新建：首尾空白过滤、空名与重名被阻止并写入统�
 
 test("歌单详情：多选添加去重、上下移、移除、改名、确认删除且媒体库与收藏保留", async ({ page }) => {
   test.setTimeout(90_000);
-  await page.goto("/");
+  await openCatalog(page);
+  await page.locator(".ty-heart").click();
 
   await openPlaylists(page);
   await createPlaylist(page, "顺序测试");
@@ -261,7 +257,7 @@ test("歌单详情：多选添加去重、上下移、移除、改名、确认�
   await expect(page.getByRole("button", { name: /^打开歌单/ })).toHaveCount(0);
   await expect(page.getByText("还没有歌单，先新建一个")).toBeVisible();
 
-  // 媒体库的三首内置曲目与默认收藏都还在
+  // 媒体库的三首 NAS 曲目与手动收藏都还在
   await page.getByRole("button", { name: "关闭我的歌单" }).click();
   await expect(page.getByTestId("bottom-sheet")).toHaveCount(0);
   await page.getByRole("button", { name: "打开媒体库" }).click();
@@ -277,7 +273,7 @@ test("歌单详情：多选添加去重、上下移、移除、改名、确认�
 
 test("歌单队列：点播、上下首、自然结束、三种循环/随机与返回全部歌曲", async ({ page }) => {
   test.setTimeout(120_000);
-  await page.goto("/");
+  await openCatalog(page);
 
   await openPlaylists(page);
   await createPlaylist(page, "队列顺序");
@@ -349,8 +345,8 @@ test("歌单队列：点播、上下首、自然结束、三种循环/随机与�
 
 test("刷新恢复：歌单与 HTTPS 直链保留，本地文件成员被过滤；损坏存储安全回退", async ({ page }) => {
   test.setTimeout(120_000);
-  await page.goto("/");
-  await addHttpTrack(page, `${BASE_URL}/assets/player/garden.m4a`);
+  await openCatalog(page);
+  await addHttpTrack(page, `${BASE_URL}/${mediaFile("garden.m4a")}`);
   await expect(page.getByTestId("track-title")).toHaveText("garden");
 
   await openPlaylists(page);
@@ -366,7 +362,7 @@ test("刷新恢复：歌单与 HTTPS 直链保留，本地文件成员被过滤�
   await library.getByRole("button", { name: /本地文件/ }).click();
   const add = page.getByRole("dialog", { name: "添加音视频" });
   await expect(add).toBeVisible();
-  await page.locator('input[type="file"]').setInputFiles(TIDE_FILE);
+  await page.locator('input[type="file"]').setInputFiles(mediaFile("tide.m4a"));
   await expect(page.getByTestId("bottom-sheet")).toHaveCount(0);
   await expect(page.getByTestId("track-title")).toHaveText("tide");
 
@@ -384,7 +380,7 @@ test("刷新恢复：歌单与 HTTPS 直链保留，本地文件成员被过滤�
   await dismissSheets(page);
 
   await page.reload();
-  await expect(page.getByTestId("track-title")).toHaveText("晚风现场");
+  await expect(page.getByTestId("track-title")).toHaveText("garden");
 
   const restored = await openPlaylists(page);
   await expect(restored.getByRole("button", { name: "打开歌单 直链歌单" })).toBeVisible();
@@ -400,13 +396,13 @@ test("刷新恢复：歌单与 HTTPS 直链保留，本地文件成员被过滤�
 
   const stored = await readPlaylistStore(page);
   expect(stored?.tracks).toHaveLength(1);
-  expect(stored?.tracks[0].src).toBe(`${BASE_URL}/assets/player/garden.m4a`);
+  expect(stored?.tracks[0].src).toBe(`${BASE_URL}/${mediaFile("garden.m4a")}`);
   expect(stored?.tracks[0].src).not.toMatch(/blob:|[?#]/);
   // Session-only members (blob: local file) are not written as playlist items.
   const itemIds = storedItemIds(stored);
   expect(itemIds).toHaveLength(2);
   expect(itemIds).toContain(stored.tracks[0].id);
-  expect(itemIds).toContain("demo-tide");
+  expect(itemIds).toContain(tideId);
   expect(itemIds.some((id) => id.startsWith("local-"))).toBe(false);
   // 统一主键只保留 items，不写旧自定义的 trackIds。
   expect(stored?.playlists[0].trackIds).toBeUndefined();
@@ -450,8 +446,8 @@ test("刷新恢复：歌单与 HTTPS 直链保留，本地文件成员被过滤�
 
 test("编辑歌单不打断播放；媒体库删除清理歌单/队列；原收藏、搜索、音视频与倍速可用", async ({ page }) => {
   test.setTimeout(120_000);
-  await page.goto("/");
-  await addHttpTrack(page, `${BASE_URL}/assets/player/garden.m4a`);
+  await openCatalog(page);
+  await addHttpTrack(page, `${BASE_URL}/${mediaFile("garden.m4a")}`);
   await expect(page.getByTestId("track-title")).toHaveText("garden");
 
   await openPlaylists(page);
@@ -545,8 +541,8 @@ test("编辑歌单不打断播放；媒体库删除清理歌单/队列；原收�
 
 test("删除当前歌单只删除定义：队列、进度与播放模式保持不变", async ({ page }) => {
   test.setTimeout(120_000);
-  await page.goto("/");
-  await addHttpTrack(page, `${BASE_URL}/assets/player/garden.m4a`);
+  await openCatalog(page);
+  await addHttpTrack(page, `${BASE_URL}/${mediaFile("garden.m4a")}`);
   await expect(page.getByTestId("track-title")).toHaveText("garden");
 
   await openPlaylists(page);
@@ -591,7 +587,7 @@ test("删除当前歌单只删除定义：队列、进度与播放模式保持�
   await expect(queue.locator(".ty-queue-scope-name")).toContainText("当前队列");
   await expect(queue.getByRole("button", { name: "返回全部歌曲" })).toBeVisible();
   await queue.getByRole("button", { name: "返回全部歌曲" }).click();
-  // 三首内置演示 + 本次添加的 garden 直链。
+  // 三首 NAS 曲目 + 本次添加的 garden 直链。
   await expect(queue.locator(".ty-queue-list li")).toHaveCount(4);
   await expect(queue.locator(".ty-queue-scope-name")).toContainText("全部歌曲");
   await expect(page.getByTestId("track-title")).toHaveText("garden");
@@ -631,8 +627,9 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
         id: "pl-main",
         name: "主线歌单",
         items: [
+          { trackId: tideId, title: "潮汐" },
           { trackId: "demo-tide", title: "潮汐" },
-          { trackId: "demo-garden", title: "林间来信" },
+          { trackId: gardenId, title: "林间来信" },
         ],
         createdAt: EARLY,
         updatedAt: EARLY,
@@ -658,7 +655,7 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
       // 来自旧自定义的普通歌单：应导入并可见。
       { id: "pl-legacy-night", name: "夜行歌单", trackIds: ["demo-evening", "garden-http"] },
       // 与主线歌单同 ID 但内容不同：冲突双方都保留，旧歌单改用新的非冲突 ID。
-      { id: "pl-main", name: "旧版同名", trackIds: ["demo-tide"] },
+      { id: "pl-main", name: "旧版同名", trackIds: ["demo-garden", "garden-http"] },
     ],
     tracks: [
       {
@@ -666,7 +663,7 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
         title: "garden",
         artist: "HTTP 链接",
         sourceLabel: "HTTP 直链",
-        src: `${BASE_URL}/assets/player/garden.m4a`,
+        src: `${BASE_URL}/${mediaFile("garden.m4a")}`,
         duration: 0,
         video: false,
       },
@@ -676,7 +673,7 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
         title: "签名链接",
         artist: "HTTP 链接",
         sourceLabel: "HTTP 直链",
-        src: `${BASE_URL}/assets/player/tide.m4a?signature=secret`,
+        src: `${BASE_URL}/${mediaFile("tide.m4a")}?signature=secret`,
         duration: 0,
         video: false,
       },
@@ -706,8 +703,8 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   );
 
   const page = await context.newPage();
-  await page.goto("/");
-  await expect(page.getByTestId("track-title")).toHaveText("晚风现场");
+  await openCatalog(page);
+  await expect(page.getByTestId("track-title")).toHaveText("garden");
 
   // 两张旧自定义歌单都出现在统一的“我的歌单”中；与主线同 ID 的旧歌单
   // 不是被丢弃，而是换成新的非冲突 ID 与主线歌单并存。
@@ -717,16 +714,16 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   await expect(dialog.getByRole("button", { name: "打开歌单 旧版同名" })).toBeVisible();
   await expect(dialog.getByRole("button", { name: /^打开歌单/ })).toHaveCount(3);
 
-  // 旧格式的 trackIds 与安全直链 tracks 记录都映射成新 items。
+  // 旧歌单仅保留安全直链，已移除的示例不会变成失效占位。
   const imported = await openPlaylistDetail(page, "夜行歌单");
-  await expect(imported.locator(".sheet-description")).toContainText("2 首");
-  expect(await memberTitles(page)).toEqual(["晚风现场", "garden"]);
+  await expect(imported.locator(".sheet-description")).toContainText("1 首");
+  expect(await memberTitles(page)).toEqual(["garden"]);
 
-  // 冲突的旧歌单保留自己的成员（demo-tide），主线歌单不受影响。
+  // 冲突的旧歌单保留自己的直链成员，主线歌单不受影响。
   await backToPlaylists(page);
   const conflicted = await openPlaylistDetail(page, "旧版同名");
   await expect(conflicted.locator(".sheet-description")).toContainText("1 首");
-  expect(await memberTitles(page)).toEqual(["潮汐"]);
+  expect(await memberTitles(page)).toEqual(["garden"]);
 
   await backToPlaylists(page);
   await page.getByRole("button", { name: "重命名歌单 夜行歌单" }).click();
@@ -749,8 +746,8 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   );
   expect(mainPlaylist?.name).toBe("主线歌单");
   expect((mainPlaylist?.items ?? []).map((item: { trackId: string }) => item.trackId)).toEqual([
-    "demo-tide",
-    "demo-garden",
+    tideId,
+    gardenId,
   ]);
 
   // 冲突的旧歌单获得新的非冲突 ID，成员与名称保持不变。
@@ -761,7 +758,7 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
   expect(conflictedPlaylist?.id).toMatch(/^pl-main-import/);
   expect(
     (conflictedPlaylist?.items ?? []).map((item: { trackId: string }) => item.trackId),
-  ).toEqual(["demo-tide"]);
+  ).toEqual(["garden-http"]);
   expect(stored?.playlists.map((playlist: { id: string }) => playlist.id).sort()).toEqual(
     ["pl-legacy-night", "pl-main", conflictedPlaylist?.id].sort(),
   );
@@ -807,7 +804,7 @@ test("旧自定义数据一次性导入：主线歌单可见、改名刷新不�
 test("直链持久化过滤 query、userinfo、签名片段，并在原生环境只接受 HTTPS", () => {
   // 普通 HTTP(S) 直链可以恢复。
   expect(isPersistablePlaylistUrl("https://cdn.example.com/song.m4a", false)).toBe(true);
-  expect(isPersistablePlaylistUrl(`${BASE_URL}/assets/player/tide.m4a`, false)).toBe(true);
+  expect(isPersistablePlaylistUrl(`${BASE_URL}/song.m4a`, false)).toBe(true);
   expect(isPersistablePlaylistUrl("https://cdn.example.com/song.m4a", true)).toBe(true);
 
   // 原生只接受 HTTPS。

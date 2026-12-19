@@ -2,9 +2,9 @@
  * Pure playlist persistence helpers.
  *
  * The unified store keeps ordered playlist members as `{ trackId, title }`
- * items. Bundled demo tracks are referenced by their stable ids; recoverable
- * HTTP(S) direct links are additionally recorded in `tracks` so a reload can
- * rebuild the playable track. Media URLs, file paths, Baidu sessions and
+ * items. NAS tracks use stable ids. Recoverable HTTP(S) direct links are
+ * additionally recorded in `tracks` so a reload can rebuild the playable
+ * track. Media URLs, file paths, Baidu sessions and
  * credentials never reach localStorage: everything else becomes an explicit
  * "reselect / re-add" placeholder instead of silently playing something else.
  *
@@ -25,14 +25,8 @@ const MAX_TRACK_TITLE = 200;
 const MAX_ARTIST = 120;
 const MAX_SOURCE_LABEL = 80;
 
-/** Bundled demo tracks whose ids are stable across reloads (no credentials). */
-const DEMO_TRACK_TITLES: Record<string, string> = {
-  "demo-evening": "晚风现场",
-  "demo-tide": "潮汐",
-  "demo-garden": "林间来信",
-};
-const DEMO_TRACK_IDS = new Set(Object.keys(DEMO_TRACK_TITLES));
-
+// Omit retired bundled items from both storage formats without affecting user titles.
+const isRetiredTrack = (id: string) => /^demo-(evening|tide|garden)$/.test(id);
 const isNasId = (id: string) => /^nas-[a-f0-9]{64}$/.test(id);
 const STORE_ID_RE = /^[A-Za-z0-9_-]{1,80}$/;
 const TRACK_ID_RE = /^[A-Za-z0-9_.:-]{1,120}$/;
@@ -75,7 +69,6 @@ export interface PlaylistTrackLike {
   src: string;
   duration: number;
   video?: boolean;
-  demo?: boolean;
 }
 
 /** Bookkeeping for the one-shot import from `tingyu.playlists.v1`. */
@@ -185,16 +178,16 @@ export function isPersistablePlaylistUrl(raw: string, native: boolean): boolean 
  */
 function isBlockedTrackId(id: string): boolean {
   const lower = id.trim().toLowerCase();
-  if (!lower) return true;
+  if (!lower || isRetiredTrack(id)) return true;
   return /^(local|tmp|temp|session|blob|data|baidu|bdpan)([-_.:]|$)/.test(lower);
 }
 
-/** Only HTTP direct links may be recorded; local, Baidu and demo links are not. */
+/** Only HTTP direct links may be recorded. */
 export function toPersistedTrack(
   track: PlaylistTrackLike,
   native: boolean,
 ): PersistedTrack | null {
-  if (track.kind !== "http" || track.demo) return null;
+  if (track.kind !== "http") return null;
   const id = readString(track.id);
   if (!TRACK_ID_RE.test(id) || isBlockedTrackId(id)) return null;
   if (!isPersistablePlaylistUrl(track.src, native)) return null;
@@ -209,12 +202,12 @@ export function toPersistedTrack(
   };
 }
 
-/** True when the track can survive a refresh: built-in demo or safe HTTP link. */
+/** True when the track can survive a refresh: NAS track or safe HTTP link. */
 export function isPersistablePlaylistTrack(
   track: PlaylistTrackLike,
   native: boolean,
 ): boolean {
-  if (track.demo || track.kind === "demo" || (track.kind === "nas" && isNasId(track.id))) return true;
+  if (track.kind === "nas" && isNasId(track.id)) return true;
   return toPersistedTrack(track, native) !== null;
 }
 
@@ -223,7 +216,7 @@ export function isPersistablePlaylistTrack(
 function sanitizePersistedTrack(raw: unknown, native: boolean): PersistedTrack | null {
   if (!isRecord(raw)) return null;
   const id = readString(raw.id);
-  if (!TRACK_ID_RE.test(id) || isBlockedTrackId(id) || isNasId(id) || DEMO_TRACK_IDS.has(id)) return null;
+  if (!TRACK_ID_RE.test(id) || isBlockedTrackId(id) || isNasId(id)) return null;
   const src = readString(raw.src);
   if (!src || !isPersistablePlaylistUrl(src, native)) return null;
   const title = clampTitle(readString(raw.title), MAX_TRACK_TITLE);
@@ -266,6 +259,7 @@ function sanitizeItems(
       continue;
     }
 
+    if (isRetiredTrack(rawId)) continue;
     const trusted = rawId !== "" && (knownTitles.has(rawId) || isNasId(rawId));
     const trackId = trusted ? rawId : "";
     if (!title && rawId) title = knownTitles.get(rawId) ?? "";
@@ -350,7 +344,7 @@ export function sanitizePlaylistStore(
     }
   }
 
-  const knownTitles = new Map<string, string>(Object.entries(DEMO_TRACK_TITLES));
+  const knownTitles = new Map<string, string>();
   trackById.forEach((track, id) => knownTitles.set(id, track.title));
 
   const playlists: Playlist[] = [];
@@ -406,7 +400,7 @@ function parseLegacyTrackIds(
   } else {
     return null;
   }
-  if (!rawId && !title) return null;
+  if (isRetiredTrack(rawId) || (!rawId && !title)) return null;
   if (rawId && titles.has(rawId)) {
     return { trackId: rawId, title: title || titles.get(rawId)! };
   }
@@ -433,12 +427,12 @@ function readLegacyStore(native: boolean): LegacyStore | null {
   if (parsed.version !== undefined && parsed.version !== PLAYLIST_STORE_VERSION) return null;
 
   const tracks: PersistedTrack[] = [];
-  const titles = new Map<string, string>(Object.entries(DEMO_TRACK_TITLES));
+  const titles = new Map<string, string>();
   const seenTracks = new Set<string>();
   if (Array.isArray(parsed.tracks)) {
     for (const entry of parsed.tracks) {
       const track = sanitizePersistedTrack(entry, native);
-      if (!track || seenTracks.has(track.id) || DEMO_TRACK_IDS.has(track.id)) continue;
+      if (!track || seenTracks.has(track.id)) continue;
       seenTracks.add(track.id);
       titles.set(track.id, track.title);
       tracks.push(track);
@@ -552,7 +546,6 @@ function remapLegacyTracks(
 ): { idMap: Map<string, string>; extraTracks: PersistedTrack[] } {
   const mainById = new Map(mainTracks.map((track) => [track.id, track]));
   const reserved = new Set<string>([
-    ...DEMO_TRACK_IDS,
     ...mainById.keys(),
     ...legacyTracks.map((track) => track.id),
   ]);
@@ -606,7 +599,7 @@ function mergeLegacyStore(
   if (!legacy) return result;
 
   const { idMap, extraTracks } = remapLegacyTracks(legacy.tracks, result.tracks);
-  const knownTitles = new Map<string, string>(Object.entries(DEMO_TRACK_TITLES));
+  const knownTitles = new Map<string, string>();
   result.tracks.forEach((track) => knownTitles.set(track.id, track.title));
   extraTracks.forEach((track) => knownTitles.set(track.id, track.title));
 
@@ -748,8 +741,8 @@ function sanitizeSaveStore(
         continue;
       }
 
-      if (DEMO_TRACK_IDS.has(rawId) || isNasId(rawId)) {
-        items.push({ trackId: rawId, title: title || DEMO_TRACK_TITLES[rawId] || "NAS 曲目" });
+      if (isNasId(rawId)) {
+        items.push({ trackId: rawId, title: title || "NAS 曲目" });
         continue;
       }
 
@@ -809,7 +802,7 @@ export function isForeignPlaylistStore(raw: string): boolean {
 }
 
 /**
- * Persist playlists plus only referenced demo ids / safe direct links.
+ * Persist playlists plus only referenced NAS ids / safe direct links.
  *
  * `previousRaw` is the raw text returned by `loadPlaylistStore`. If storage
  * changed since then, or holds an unknown version, the write is refused with

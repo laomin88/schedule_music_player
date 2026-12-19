@@ -40,7 +40,7 @@ function Modal({ title, close, children, error }) {
   </dialog>;
 }
 
-function Output({ status, saving, save, sample }) {
+function Output({ status, saving, save, sampleTrack }) {
   const [address, choose] = useState(status.speaker?.address || '');
   const [volume, change] = useState(status.volume);
   const [info, setInfo] = useState(null);
@@ -127,9 +127,9 @@ function Output({ status, saving, save, sample }) {
     </div>}
     <label className="spread"><span><SpeakerHigh/>播放音量</span>{volume}%</label>
     <input type="range" aria-label="播放音量" min="1" max="100" value={volume} onChange={e => change(+e.target.value)}/>
-    <small>保存后从下次播放生效。试听会替换当前播放，持续 5 秒，音量最高为 15%。</small>
+    <small>保存后从下次播放生效。{sampleTrack ? <>试听《{sampleTrack.title}》会替换当前播放，持续 5 秒，音量最高为 15%。</> : "请先添加 NAS 曲目再试听。"}</small>
     <footer>
-      <button disabled={!selected || busy || !!info.issues.length} onClick={() => sample(address, volume)}><Play/>保存并试听</button>
+      <button disabled={!sampleTrack || !selected || busy || !!info.issues.length} onClick={() => save(address, volume, sampleTrack.id)}><Play/>保存并试听</button>
       <button className="primary" disabled={!selected || busy} onClick={() => save(address, volume)}>保存设置</button>
     </footer>
   </>;
@@ -180,7 +180,7 @@ function Editor({ item, selection, status, tracks, playlists, save, busy }) {
           <option value="">选择歌单</option>
           {playlists.map(p => <option key={p.id} disabled={!p.valid} value={p.id}>{p.name} · {p.reason || p.ids.length+' 首'}</option>)}
         </select>
-        <small>保存时复制曲目顺序。仅含内置作品和 NAS 曲目的歌单可用。</small>
+        <small>保存时复制曲目顺序。歌单中的所有曲目都需来自 NAS 曲库。</small>
       </label>}
       {draft.playlistName && <small>已选来源 · {draft.playlistName}</small>}
       <div className="spread"><b>按勾选顺序播放 · {draft.ids.length} 首</b>
@@ -232,9 +232,9 @@ function App() {
     finally { lock(false); }
   }
   const output = () => open('蓝牙输出');
-  const saveOutput = (address, volume, sample) => work(async () => {
+  const saveOutput = (address, volume, sampleId) => work(async () => {
     accept(await api('output', { address, volume }));
-    if (sample) accept(await api('sample', {}));
+    if (sampleId) accept(await api('sample', { id: sampleId }));
     open(null);
   });
   const act = (route, body = {}) => work(async () => { accept(await api(route, body)); open(null); });
@@ -289,7 +289,7 @@ function App() {
       return {...list, ids, valid: !reason, reason};
     });
     const eligible = player.queue.map(t=>toNAS(t.id)).filter(id=>available.has(id));
-    const selected = toNAS(player.current.id);
+    const selected = toNAS(player.current?.id);
     const ids = eligible.length <= 500 ? eligible : [selected];
     const index = ids.indexOf(selected);
     return <>
@@ -343,7 +343,7 @@ function App() {
           query={query} search={set} busy={busy} reload={reload} local={local} play={play}
           plan={selection => open('新建计划', undefined, selection)}/>}
         {tab === 2 && <>
-          <small>可从本机歌单发起后台播放。仅支持 NAS 曲目与内置作品，不会上传本机文件。</small>
+          <small>可从本机歌单发起后台播放。仅支持 NAS 曲目，不会上传本机文件。</small>
           {!playlists.length && <div className="empty"><Playlist/><h3>还没有歌单</h3><small>在本机播放的媒体库里创建歌单。</small></div>}
           {playlists.map(list => <article key={list.id} className="spread"><Playlist/>
             <div className="details">{list.name}<small>{list.reason || list.ids.length+' 首'}</small></div>
@@ -357,7 +357,7 @@ function App() {
       </section>
     </div>
     {modal && <Modal title={modal.type} close={() => open(null)} error={error}>
-      {modal.type === '蓝牙输出' ? <Output status={status} saving={busy} save={saveOutput} sample={(a,v) => saveOutput(a,v,true)}/>
+      {modal.type === '蓝牙输出' ? <Output status={status} saving={busy} save={saveOutput} sampleTrack={available.get(selected) ?? tracks[0]}/>
         : modal.type === '删除计划' ? <><p>删除 {pad2(modal.item.hour)}:{pad2(modal.item.minute)} 的计划？音乐文件会保留。</p>
           <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => act('plan',{ op:'delete', id:modal.item.id })}>确认删除</button></footer></>
         : <Editor playlists={playlists} selection={modal.selection} item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}

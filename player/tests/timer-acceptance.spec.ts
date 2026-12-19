@@ -1,3 +1,4 @@
+import { openCatalog } from "./media-fixture";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 /**
@@ -35,7 +36,7 @@ async function switchDevice(page: Page, device: "iphone" | "pixel-10") {
 async function boot(page: Page, opts?: { device?: Screen }) {
   // 2026-10-01 23:58，本地时区；默认新建草稿会落在次日 00:08。
   await page.clock.setFixedTime(new Date(2026, 9, 1, 23, 58, 0));
-  await page.goto("/");
+  await openCatalog(page);
   await expect(page.getByTestId("device-screen")).toBeVisible();
   await expect(page.getByTestId("track-title")).toBeVisible();
   if (opts?.device === "pixel") {

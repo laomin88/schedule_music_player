@@ -426,9 +426,8 @@ function asNumber(value: unknown, fallback: number): number {
   return typeof value === "number" && Number.isFinite(value) ? value : fallback;
 }
 
-/** Bundled demo tracks whose ids are stable across reloads (no credentials). */
 // NAS tracks use stable opaque identifiers, never physical paths or stream URLs.
-const stableTrack = (id: string) => /^(?:demo-(?:evening|tide|garden)|nas-[a-f0-9]{64})$/.test(id);
+const stableTrack = (id: string) => /^nas-[a-f0-9]{64}$/.test(id);
 /** Finite fallback when a persisted duration limit cannot be understood. */
 const DEFAULT_DURATION_MINUTES = 30;
 
@@ -596,7 +595,7 @@ export function sanitizeStore(raw: unknown): ScheduleStore {
 
 /**
  * Persistable form of a target. Session ids, file paths, temporary URLs and
- * links must never reach localStorage: only the bundled demo and NAS ids survive, and
+ * links must never reach localStorage: only NAS ids survive, and
  * every other track keeps just the "reselect required" semantics (empty id).
  */
 function serializeTarget(target: ScheduleTarget): ScheduleTarget {

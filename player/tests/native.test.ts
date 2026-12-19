@@ -1,19 +1,22 @@
+import { mediaFile } from "./media-fixture";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 // Capacitor 独立移动入口（dist-native）触屏回归；由 playwright.native.config.ts 单独匹配。
 const MEDIA = "video.ty-shared-media";
-const LOCAL_FILES = [
-  "public/assets/player/tide.m4a",
-  "public/assets/player/garden.m4a",
-  "public/assets/player/evening.mp4",
-];
+async function importLocalFiles(page: Page) {
+  const files = ["晚风现场.mp4", "潮汐.m4a", "林间来信.m4a"].map(mediaFile);
+  await page.locator('input[type="file"]').setInputFiles(files);
+  await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "暂停");
+  await page.getByTestId("play-toggle").tap();
+  await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "播放");
+}
 
 async function waitForMedia(page: Page): Promise<Locator> {
   const el = page.locator(MEDIA).first();
   await expect
     .poll(() => el.evaluate((v: HTMLVideoElement) => v.readyState), {
       timeout: 20_000,
-      message: "内置媒体元数据应加载（readyState >= 1）",
+      message: "导入的媒体元数据应加载（readyState >= 1）",
     })
     .toBeGreaterThanOrEqual(1);
   return el;
@@ -73,7 +76,8 @@ test.describe("Capacitor 原生移动入口", () => {
 
   test("无模拟外框/状态栏/设备选择器，核心控件可触达", async ({ page }) => {
     await expect(page.locator(".ty-root")).toBeVisible();
-    await expect(page.getByTestId("track-title")).toHaveText("晚风现场");
+    await expect(page.getByTestId("track-title")).toHaveText("还没有曲目");
+    await expect(page.locator(MEDIA)).not.toHaveAttribute("src");
     for (const selector of [
       ".phone-stage", ".phone-device", ".phone-bezel", ".device-picker-trigger",
       ".device-picker-menu", ".status-bar", ".home-indicator", ".keyboard-dock",
@@ -96,6 +100,7 @@ test.describe("Capacitor 原生移动入口", () => {
   });
 
   test("媒体库弹层：搜索过滤、filechooser 加文件、原生溢出可滚动", async ({ page }) => {
+    await importLocalFiles(page);
     const libraryButton = page.getByRole("button", { name: "打开媒体库" });
     await libraryButton.tap();
     const library = page.getByRole("dialog", { name: "媒体库" });
@@ -109,13 +114,13 @@ test.describe("Capacitor 原生移动入口", () => {
     await expect(library.locator(".ty-track-title")).toHaveCount(3);
 
     // 弹层内按钮触发隐藏 input：通过 filechooser 事件交付真实文件，不在弹层里找 input。
-    await library.getByRole("button", { name: /本地文件/ }).tap();
+    await library.getByRole("button", { name: /^本地文件/ }).tap();
     const addDialog = page.getByRole("dialog", { name: "添加音视频" });
     await expect(addDialog).toBeVisible();
     const chooserPromise = page.waitForEvent("filechooser");
     await addDialog.getByRole("button", { name: /选择本地音视频文件/ }).tap();
     const chooser = await chooserPromise;
-    await chooser.setFiles(LOCAL_FILES);
+    await chooser.setFiles(["a.m4a", "b.m4a", "c.mp4"].map(mediaFile));
 
     await expect(page.getByRole("dialog")).toHaveCount(0);
     await libraryButton.tap();
@@ -142,6 +147,7 @@ test.describe("Capacitor 原生移动入口", () => {
   });
 
   test("歌单原生入口：创建、空歌单禁用播放、从媒体库添加", async ({ page }) => {
+    await importLocalFiles(page);
     await page.getByRole("button", { name: "打开媒体库" }).tap();
     const library = page.getByRole("dialog", { name: "媒体库" });
     await expect(library).toBeVisible();
@@ -170,12 +176,13 @@ test.describe("Capacitor 原生移动入口", () => {
   });
 
   test("真实媒体：进度推进/暂停冻结/波形拖动/倍速/视口切换保状态/切歌", async ({ page }) => {
+    await importLocalFiles(page);
     const media = await waitForMedia(page);
     const playButton = page.getByTestId("play-toggle");
     const title = page.getByTestId("track-title");
     await expect(title).toHaveText("晚风现场");
 
-    // 初始恢复位置可能是 92s：以点击前 currentTime 为基线探测真实推进。
+    // 以点击前 currentTime 为基线探测真实推进。
     const startedAt = await media.evaluate((v: HTMLVideoElement) => v.currentTime);
     await playButton.tap();
     await expect(playButton).toHaveAttribute("aria-label", "暂停");
@@ -247,9 +254,9 @@ test.describe("Capacitor 原生移动入口", () => {
       .poll(
         () =>
           media.evaluate(
-            (v: HTMLVideoElement) => /tide\.m4a/.test(v.currentSrc) && !v.paused && v.currentTime > 0.2,
+            (v: HTMLVideoElement) => v.currentSrc.startsWith("blob:") && v.videoWidth === 0 && !v.paused && v.currentTime > 0.2,
           ),
-        { timeout: 20_000, message: "切歌后应加载并真实播放 tide.m4a" },
+        { timeout: 20_000, message: "切歌后应加载并真实播放本地音频" },
       )
       .toBe(true);
   });

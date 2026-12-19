@@ -293,6 +293,20 @@ img {
     0 0 0 calc(5 * var(--u)) rgba(255, 255, 255, 0.16);
 }
 
+.ty-disc-cover-fallback {
+  width: 59%;
+  height: 59%;
+  display: grid;
+  place-items: center;
+  color: #9663de;
+  background: linear-gradient(145deg, #f6f2ff, #ded0fa);
+}
+
+.ty-disc-cover-fallback svg {
+  width: 38%;
+  height: 38%;
+}
+
 .ty-disc-cover img {
   width: 100%;
   height: 100%;
@@ -449,6 +463,13 @@ img {
   height: calc(36 * var(--u));
   display: flex;
   align-items: center;
+}
+
+.ty-empty-progress {
+  width: 100%;
+  height: 3px;
+  border-radius: 2px;
+  background: var(--ty-wave-off);
 }
 
 .ty-wave-host {
@@ -612,6 +633,11 @@ img {
 .ty-ctl svg {
   width: calc(26 * var(--u));
   height: calc(26 * var(--u));
+}
+
+.ty-skip:disabled {
+  opacity: 0.35;
+  cursor: default;
 }
 
 .ty-skip svg {
@@ -1150,8 +1176,7 @@ img {
 }
 
 .ty-track-list,
-.ty-queue-list,
-.ty-sample-list {
+.ty-queue-list {
   list-style: none;
   margin: 0;
   padding: 2px;
@@ -1430,7 +1455,8 @@ img {
   margin-top: 2px;
 }
 
-.ty-demo-banner {
+.ty-baidu-detail {
+  margin-top: 2px;
   display: flex;
   align-items: flex-start;
   gap: 10px;
@@ -1441,20 +1467,20 @@ img {
   color: #6b4a9e;
 }
 
-.ty-demo-banner > svg {
+.ty-baidu-detail > svg {
   flex: 0 0 auto;
   margin-top: 1px;
   color: #8a5cf0;
 }
 
-.ty-demo-banner strong {
+.ty-baidu-detail strong {
   display: block;
   font-size: 13.5px;
   font-weight: 700;
   color: #54308f;
 }
 
-.ty-demo-banner p {
+.ty-baidu-detail p {
   margin: 4px 0 0;
   font-size: 11.5px;
   line-height: 1.6;
@@ -1496,41 +1522,6 @@ img {
 .ty-folder-row svg:last-child {
   flex: 0 0 auto;
   transition: transform 0.2s ease;
-}
-
-.ty-sample-list {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-top: 8px;
-  padding: 0;
-}
-
-.ty-sample-row {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 10px;
-  padding: 8px 10px;
-  border-radius: 15px;
-  background: #faf7ff;
-  text-align: left;
-  transition: background-color 0.18s ease;
-}
-
-.ty-sample-row:hover {
-  background: #f1e8ff;
-}
-
-.ty-add-mini {
-  flex: 0 0 auto;
-  width: 29px;
-  height: 29px;
-  display: grid;
-  place-items: center;
-  border-radius: 50%;
-  background: #ece2ff;
-  color: #7a45d6;
 }
 
 .ty-primary-block {
@@ -1746,10 +1737,6 @@ img {
   white-space: nowrap;
   overflow: hidden;
   text-overflow: ellipsis;
-}
-
-.ty-detail-demo {
-  margin-top: 2px;
 }
 
 .ty-detail-actions {
@@ -3101,15 +3088,15 @@ img {
   background: #f1e9ff;
 }
 
-/* ---- Collapsible built-in samples ---- */
-.ty-baidu-samples {
+/* ---- Baidu authorization ---- */
+.ty-dev-auth {
   border-radius: 19px;
   border: 1px solid #e6d9fc;
   background: #fdfbff;
   overflow: hidden;
 }
 
-.ty-baidu-samples > summary {
+.ty-dev-auth > summary {
   list-style: none;
   display: flex;
   align-items: flex-start;
@@ -3119,52 +3106,43 @@ img {
   background: linear-gradient(135deg, #f1e9ff, #f8f3ff);
 }
 
-.ty-baidu-samples > summary::-webkit-details-marker {
+.ty-dev-auth > summary::-webkit-details-marker {
   display: none;
 }
 
-.ty-baidu-samples > summary:focus-visible {
+.ty-dev-auth > summary:focus-visible {
   outline: 2px solid rgba(145, 79, 234, 0.55);
   outline-offset: -2px;
 }
 
-.ty-demo-summary-text {
+.ty-auth-summary-text {
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.ty-demo-summary-text strong {
+.ty-auth-summary-text strong {
   display: block;
   font-size: 13.5px;
   font-weight: 700;
   color: #54308f;
 }
 
-.ty-demo-summary-text p {
+.ty-auth-summary-text p {
   margin: 3px 0 0;
   font-size: 11.5px;
   line-height: 1.5;
   color: #8a7aa8;
 }
 
-.ty-demo-chevron {
+.ty-auth-chevron {
   flex: 0 0 auto;
   margin-top: 3px;
   color: #9a8db5;
   transition: transform 0.22s ease;
 }
 
-.ty-baidu-samples[open] .ty-demo-chevron {
+.ty-dev-auth[open] .ty-auth-chevron {
   transform: rotate(90deg);
-}
-
-.ty-baidu-samples .ty-sample-list {
-  margin: 0;
-  padding: 8px 10px 10px;
-}
-
-.ty-baidu-samples .ty-sample-row {
-  background: #faf7ff;
 }
 
 /* ---- Connected state bar ---- */

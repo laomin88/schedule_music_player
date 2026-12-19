@@ -90,7 +90,7 @@ export function Library({library, picker, folder, changeFolder, query, search, b
       <button aria-label={'本机播放 ' + t.title} title="本机播放" onClick={() => local(t.id)}><Headphones/></button>
       <button aria-label={'NAS 播放 ' + t.title} title="NAS 播放" onClick={() => play({id:t.id})}><Play weight="fill"/></button>
     </article>)}
-    {!filtered.length && <div className="empty">{selected && !query ? '此文件夹中没有可播放的作品' : '没有匹配的曲目'}</div>}
+    {!filtered.length && <div className="empty">{query ? '没有匹配的曲目' : selected ? '此文件夹中没有可播放的作品' : '请选择包含音视频的 NAS 文件夹'}</div>}
     {filtered.length > limit && <button onClick={() => setLimit(limit + 100)}>显示更多</button>}
   </>;
 }

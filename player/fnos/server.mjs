@@ -1,5 +1,5 @@
 import { createServer } from 'node:http';
-import { chmodSync, existsSync, readFileSync, realpathSync } from 'node:fs';
+import { chmodSync, readFileSync, realpathSync } from 'node:fs';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { streamTrack, mediaType } from './media.mjs';
@@ -12,7 +12,6 @@ const types = { js: 'text/javascript', png: 'image/png', css: 'text/css', html: 
 
 export async function application({ home, data, roots = [], directories, audio }) {
   const engine = new Engine(join(data, 'state.json'), audio);
-  const demo = realpathSync(join(home, 'tide.m4a'));
   let warnings, folders, live, scanning, probing;
   let outputs = { speakers: [], issues: [], controllers: [] };
   let discovery, radio;
@@ -24,11 +23,7 @@ export async function application({ home, data, roots = [], directories, audio }
   }
   async function refresh() {
     const access = directories ? await directories() : {roots, live:false};
-    const result = await scan(access.roots, demo);
-    for (const [id, title, file] of [['demo-evening', '晚风现场', 'evening.mp4'], ['demo-garden', '林间来信', 'garden.m4a']]) {
-      const path = join(home, file);
-      if (existsSync(path)) result.files.set(id, {id, title, folder: '听屿内置', path: realpathSync(path)});
-    }
+    const result = await scan(access.roots);
     engine.files = result.files;
     warnings = result.warnings;
     folders = result.folders;
@@ -83,7 +78,7 @@ export async function application({ home, data, roots = [], directories, audio }
           {index:body.index, mode:body.mode, position:body.position, speed:body.speed});
         break;
       case '/control': engine.control(body.action, body.value); break;
-      case '/sample': void engine.start(['demo-tide'], null, true); break;
+      case '/sample': void engine.start([body.id], null, true); break;
       case '/stop': engine.stop(); engine.log('手动停止'); break;
       default: throw new Error('未知操作。');
     }

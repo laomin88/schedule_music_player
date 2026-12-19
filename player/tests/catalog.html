@@ -1,0 +1,25 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head><meta charset="UTF-8" /><title>播放器曲库测试</title></head>
+  <body>
+    <div id="root"></div>
+    <script type="module">
+      import { createElement, StrictMode } from "react";
+      import { createRoot } from "react-dom/client";
+      import { MobileRuntime } from "../src/mobile";
+      import Prototype from "../src/Prototype";
+      import "../src/styles.css";
+      import "../src/prototype.css";
+
+      const fnos = {
+        background: false,
+        catalog: (window.testCatalog ?? []).map(track => ({ ...track, folder: "Music" })),
+        refresh: async () => {},
+        render: () => null,
+      };
+      createRoot(document.getElementById("root")).render(
+        createElement(StrictMode, null, createElement(MobileRuntime, null, createElement(Prototype, { fnos }))),
+      );
+    </script>
+  </body>
+</html>

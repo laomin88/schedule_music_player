@@ -12,7 +12,7 @@ import { devices, ffmpegArgs } from '../audio.mjs';
 const time = (minute, seconds = 0) => new Date(2026, 11, 21, 9, minute, seconds).getTime();
 const speaker = { address: 'AA:BB:CC:DD:EE:FF', name: '测试音箱' };
 const item = { op: 'save', hour: 9, minute: 1, action: 'play', repeat: 'once', date: '2026-12-21',
-  weekdays: [], durationMinutes: null, ids: ['demo-tide'] };
+  weekdays: [], durationMinutes: null, ids: ['track-a'] };
 
 function temp(t) {
   const dir = mkdtempSync(join(tmpdir(), 'tingyu-test-'));
@@ -23,7 +23,7 @@ function fixture(t, audio) {
   const path = join(temp(t), 'state.json');
   const reload = () => {
     const engine = new Engine(path, audio);
-    engine.files.set('demo-tide', { title: '潮汐' });
+    engine.files.set('track-a', { title: '潮汐' });
     return engine;
   };
   const engine = reload();
@@ -39,10 +39,10 @@ test('音乐目录忽略符号链接、隐藏文件及非媒体，刷新后 ID �
   writeFileSync(join(dir,'private.env'),'');
   symlinkSync(join(dir,'private.env'),join(dir,'fake.mp3'));
   symlinkSync(dir,join(dir,'loop'));
-  const { files } = await scan([dir], 'demo');
-  assert.equal(files.size,2);
-  assert.deepEqual([...files.keys()], [...(await scan([dir], 'demo')).files.keys()]);
-  assert.equal([...files.values()][1].title, '一首歌');
+  const { files } = await scan([dir]);
+  assert.equal(files.size,1);
+  assert.deepEqual([...files.keys()], [...(await scan([dir])).files.keys()]);
+  assert.equal([...files.values()][0].title, '一首歌');
 });
 
 test('无浏览器时服务重启后按计划播放，单次停用，重复计划当天不重播', async t => {
@@ -127,9 +127,11 @@ test('蓝牙输出参数仅允许有效地址与有限音量', () => {
 
 test('网关仅限管理员，私有文件不可访问，跨站请求拒绝，曲库不暴露文件路径', async t => {
   const home = temp(t);
-  writeFileSync(join(home,'tide.m4a'),'');
-  const { server, shutdown } = await application({ home, data: home, roots: [],
-    audio: { inspect: async () => ({ speakers:[speaker], issues: [] }) } });
+  const music = temp(t);
+  let sample;
+  const { server, shutdown } = await application({ home, data: home, roots: [music],
+    audio: { inspect: async () => ({ speakers:[speaker], issues: [] }), connect: async () => {},
+      play: async track => { sample = track.title; } } });
   t.after(shutdown);
   server.listen(0,'127.0.0.1');
   await once(server, 'listening');
@@ -140,13 +142,20 @@ test('网关仅限管理员，私有文件不可访问，跨站请求拒绝，�
   assert.equal((await fetch(base+'status',{headers:{...headers,'X-Trim-Isadmin':'false'}})).status,403);
   assert.equal((await fetch(base+'state.json',{headers})).status,404);
   assert.equal((await post('plan',item,{'Sec-Fetch-Site':'cross-site'})).status,403);
-  assert.equal((await post('play',{id:'demo-tide'})).status,400);
+  assert.equal((await post('play',{id:'track-a'})).status,400);
   assert.equal((await post('inspect',{})).status,200);
   assert.equal((await post('output',{address:speaker.address,volume:15})).status,200);
   assert.equal((await post('output',{address:'fake',volume:15})).status,400);
-  const library = await (await fetch(base+'library',{headers})).json();
-  assert.equal(library.tracks[0].path,undefined);
-  assert.equal((await post('plan',{...item,repeat:'daily'})).status,200);
+  assert.deepEqual((await (await fetch(base+'library',{headers})).json()).tracks, []);
+  assert.equal((await post('sample',{})).status,400);
+  writeFileSync(join(music,'测试音频.m4a'),'');
+  const library = await (await post('refresh',{})).json();
+  assert.equal(library.tracks.length,1);
+  const [{ id, path }] = library.tracks;
+  assert.equal(path,undefined);
+  assert.equal((await post('sample',{id})).status,200);
+  assert.equal(sample,'测试音频');
+  assert.equal((await post('plan',{...item,ids:[id],repeat:'daily'})).status,200);
   const status = await (await fetch(base+'status',{headers})).json();
   assert.equal(status.schedules.length,1);
 });
@@ -154,7 +163,6 @@ test('网关仅限管理员，私有文件不可访问，跨站请求拒绝，�
 test('只有本次搜索的管理员可在两分钟内配对，连接成功不改动保存的输出', async t => {
   t.mock.timers.enable({ apis: ['Date'], now: time(0) });
   const home = temp(t);
-  writeFileSync(join(home, 'tide.m4a'), '');
   const calls = [];
   let ready = false;
   const { engine, server, shutdown } = await application({ home, data: home, roots: [], audio: {
@@ -197,7 +205,7 @@ test('NAS 播放器按队列、进度和倍速交接，暂停期间可定位，�
       return once(signal, 'abort');
     },
   });
-  const ids = ['demo-tide','demo-garden'];
+  const ids = ['track-a','track-b'];
   engine.files.set(ids[1], {title:'林间来信'});
   t.after(() => engine.stop());
   void engine.start(ids, null, false, {index:1, position:12, speed:1.25, mode:'repeat-all'});
@@ -276,13 +284,13 @@ test('歌单计划保留独立快照，定时暂停可续播，旧版停止任�
   assert.equal(restarted.playback.state,'idle');
 });
 
-test('管理员可按范围读取内置与 NAS 音视频，拒绝越界、替换链接、非法分享与未授权访问',async t=>{
+test('管理员可按范围读取 NAS 音视频，拒绝越界、替换链接、非法分享与未授权访问',async t=>{
   const home = temp(t);
   const dir = join(home,'Music');
   mkdirSync(dir);
   const path = join(dir,'球场.mp4');
   writeFileSync(path,'0123456789');
-  writeFileSync(join(home,'tide.m4a'),'tide');
+  writeFileSync(join(home,'private.m4a'),'private');
   const {server,shutdown} = await application({home,data:home,roots:[dir]});
   t.after(shutdown);
   server.listen(0,'127.0.0.1');
@@ -295,7 +303,7 @@ test('管理员可按范围读取内置与 NAS 音视频，拒绝越界、替换
   const url=base+'media/'+track.id;
   const range = Range=>fetch(url,{headers:{...headers,Range}});
   assert.equal((await fetch(url)).status,403);
-  assert.equal(await (await fetch(base+'media/demo-tide',{headers})).text(),'tide');
+  assert.equal((await fetch(base+'media/demo-tide',{headers})).status,404);
   assert.equal((await fetch(base+'media/unlisted',{headers})).status,404);
   const head=await fetch(url,{headers,method:'HEAD'});
   assert.equal(head.headers.get('Content-Length'),'10');
@@ -311,7 +319,7 @@ test('管理员可按范围读取内置与 NAS 音视频，拒绝越界、替换
     assert.equal((await range(r)).status,416);
   }
   rmSync(path);
-  symlinkSync(join(home,'tide.m4a'),path);
+  symlinkSync(join(home,'private.m4a'),path);
   assert.equal((await fetch(url,{headers})).status,404);
   const share=extra=>fetch(base+'share',{method:'POST',headers:{...headers,'Content-Type':'application/json',...extra},
     body:JSON.stringify({url:'http://127.0.0.1/',media:true})});

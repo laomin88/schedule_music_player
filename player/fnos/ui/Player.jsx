@@ -4,10 +4,9 @@ import {
   MusicNote, Pause, Play, Playlist, Plus, SkipBack, SkipForward, Stop, Timer, Waveform,
 } from '@phosphor-icons/react';
 
-const disc = '/app/tingyu/assets/disc.png';
 const modes = { normal:'顺序播放', shuffle:'随机播放', 'repeat-one':'单曲循环', 'repeat-all':'列表循环' };
 export const toNAS = id => id?.replace(/^nas-/, '');
-export const fromNAS = id => id.startsWith('demo-') ? id : 'nas-' + id;
+export const fromNAS = id => 'nas-' + id;
 const elapsed = seconds => Math.floor(seconds/60) + ':' + String(Math.floor(seconds%60)).padStart(2, '0');
 
 export function Switch({background, toggle, playing, remote}) {
@@ -43,11 +42,11 @@ export function Collection({player, refresh, busy, error}) {
     {error && <small role="alert">{error}</small>}
     <div className="fn-list">
       {list.slice(0,limit).map(t => {
-        const active = player.current.id === t.id;
+        const active = player.current?.id === t.id;
         const favorite = player.favorites.has(t.id);
         return <div className="fn-song" data-current={active} key={t.id}>
           <button className="fn-track" onClick={() => active && player.playing ? player.pause() : queue ? player.playInQueue(t.id) : player.play(t.id)}>
-            {t.cover || t.id === 'demo-evening' ? <img src={t.cover || disc} alt=""/> : <i><MusicNote weight="fill"/></i>}
+            {t.cover ? <img src={t.cover} alt=""/> : <i><MusicNote weight="fill"/></i>}
             <span><strong>{t.title}</strong><small>{t.artist} · {t.sourceLabel}</small></span>
             {active && player.playing ? <Pause weight="fill"/> : <Play weight="fill"/>}
           </button>

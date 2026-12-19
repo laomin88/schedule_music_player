@@ -1,3 +1,4 @@
+import { openCatalog } from "./media-fixture";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 /**
@@ -17,7 +18,7 @@ test.describe.configure({ timeout: 90_000 });
 
 test.beforeEach(async ({ page }) => {
   await page.clock.setFixedTime(START);
-  await page.goto("/");
+  await openCatalog(page);
   await expect(page.getByTestId("device-screen")).toBeVisible();
   await expect(page.getByTestId("track-title")).toBeVisible();
   await waitForMetadata(page);
@@ -244,10 +245,10 @@ test("从定时编辑器新建歌单任务，保留草稿，刷新后按计划�
   await expect(page.getByTestId("track-title")).toBeVisible();
   await waitForMetadata(page);
 
-  // 真实用户手势先让媒体可自动播放；随后停在 92s。
+  // 真实用户手势先让媒体可自动播放，随后暂停。
   await page.getByTestId("play-toggle").click();
   await expect.poll(() => isPaused(page)).toBe(false);
-  await expect.poll(() => mediaTime(page)).toBeGreaterThan(92.2);
+  await expect.poll(() => mediaTime(page)).toBeGreaterThan(0.2);
   await page.getByTestId("play-toggle").click();
   await expect.poll(() => isPaused(page)).toBe(true);
 

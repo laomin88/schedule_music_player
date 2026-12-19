@@ -237,10 +237,10 @@ test("只能通过选择器切换时不显示刷新，也不会因缺少列表�
   expect(await sinkId(page)).toBe("spk-b");
 });
 
-test("首帧暂停、输出枚举去重、选择器授权且切换保留进度与模式", async ({ page }) => {
+test("空库暂停、输出枚举去重、选择器授权且切换保留进度与模式", async ({ page }) => {
   await launch(page);
   await expect.poll(() => page.evaluate(() => Boolean(document.querySelector("video")?.paused)), { timeout: 10_000 }).toBe(true);
-  await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "播放");
+  await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "添加音视频");
   await openOutputSheet(page);
   const rows = page.locator(".ty-output-rows .ty-speed-row");
   await expect(rows).toHaveCount(3);

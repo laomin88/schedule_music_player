@@ -119,7 +119,6 @@ import {
 /* ---------------------------------- types --------------------------------- */
 const onNas = document.documentElement.hasAttribute("data-fnos");
 const art = (name: string) => (onNas ? "/app/tingyu/assets/" : "/assets/player/") + name;
-const sample = (id: string, file: string) => onNas ? "/app/tingyu/media/demo-" + id : "/assets/player/" + file;
 const isNativeApp = document.documentElement.hasAttribute("data-native");
 type NearbyDevice = { id: string; name: string; state: "nearby" | "pairing" | "paired" | "connected" };
 const deviceLabels = { nearby: "附近设备", pairing: "配对中…", paired: "已配对", connected: "音频已连接" };
@@ -146,7 +145,7 @@ const isIOSApp = isNativeApp && Capacitor.getPlatform() === "ios";
 const shareLabels = { douyin: "抖音", xiaohongshu: "小红书", file: "系统分享" };
 const phaseLabels = { resolving: "正在解析作品…", downloading: "正在下载到本机…", saving: "正在保存…" };
 type ShareJob = Pending & { title?: string };
-type SourceKind = Item["platform"] | "demo" | "local" | "baidu" | "http" | "nas";
+type SourceKind = Item["platform"] | "local" | "baidu" | "http" | "nas";
 type Mode = "listen" | "video";
 type PlayMode = "normal" | "shuffle" | "repeat-one" | "repeat-all";
 const PLAY_MODE_ORDER: PlayMode[] = ["normal", "shuffle", "repeat-one", "repeat-all"];
@@ -207,8 +206,6 @@ interface Track {
   peaks: number[];
   cover?: string;
   video?: boolean;
-  /** 内置演示曲目（kind 为 "demo"），不代表真实网盘内容。 */
-  demo?: boolean;
   blobUrl?: string;
   sizeLabel?: string;
   /** 真实百度网盘曲目：fs_id（十进制字符串）与连接标识。 */
@@ -305,7 +302,7 @@ function baiduLoginUrl(): string {
 }
 
 /**
- * Dedup key for baidu selection: session + fs_id. Demo/local/http ids live in
+ * Dedup key for baidu selection: session + fs_id. Local/http ids live in
  * their own namespaces and never collide.
  */
 function baiduTrackKey(sessionId: string, fsId: string): string {
@@ -427,8 +424,6 @@ interface ToastData {
 
 /* --------------------------------- helpers -------------------------------- */
 
-const INITIAL_TIME = 92; // 01:32, design's paused first-frame position
-
 function mulberry32(seed: number) {
   let a = seed >>> 0;
   return () => {
@@ -451,30 +446,13 @@ function hashStringSeed(value: string): number {
 }
 
 /** 66 hand-shaped-looking static bars; purely decorative / illustrative. */
-function makePeaks(seed: number, shape: "evening" | "tide" | "garden" | "random" = "random"): number[] {
+function makePeaks(seed: number): number[] {
   const rnd = mulberry32(seed);
-  const bars = 66;
-  return Array.from({ length: bars }, (_, i) => {
-    const t = i / (bars - 1);
-    let v = 0.14 + rnd() * 0.4;
-    if (shape === "evening") {
-      v += Math.exp(-((i - 27) ** 2) / 22) * 0.62;
-      v += Math.exp(-((i - 20) ** 2) / 10) * 0.22;
-      v += Math.exp(-((i - 47) ** 2) / 26) * 0.2;
-    } else if (shape === "tide") {
-      v += Math.sin(t * Math.PI * 2.2) * 0.18 + Math.exp(-((i - 38) ** 2) / 30) * 0.34;
-    } else if (shape === "garden") {
-      v += Math.exp(-((i - 14) ** 2) / 16) * 0.3 + Math.exp(-((i - 52) ** 2) / 20) * 0.26;
-    } else {
-      v += Math.exp(-((i - Math.floor(rnd() * 60)) ** 2) / 12) * 0.3;
-    }
+  return Array.from({ length: 66 }, (_, i) => {
+    const v = 0.14 + rnd() * 0.4 + Math.exp(-((i - Math.floor(rnd() * 60)) ** 2) / 12) * 0.3;
     return Math.max(0.07, Math.min(1, v));
   });
 }
-
-const EVENING_PEAKS = makePeaks(20260312, "evening");
-const TIDE_PEAKS = makePeaks(77123, "tide");
-const GARDEN_PEAKS = makePeaks(90421, "garden");
 
 function formatTime(sec: number) {
   if (!Number.isFinite(sec) || sec < 0) return "00:00";
@@ -488,67 +466,13 @@ function formatSize(bytes: number) {
   return `${(bytes / 1024 / 1024).toFixed(1)} MB`;
 }
 
-const DEMO_TRACKS: Track[] = [
-  {
-    id: "demo-evening",
-    title: "晚风现场",
-    artist: "岛屿乐队",
-    sourceLabel: "内置演示",
-    kind: "demo",
-    src: sample("evening", "evening.mp4"),
-    duration: 248,
-    peaks: EVENING_PEAKS,
-    video: true,
-    demo: true,
-  },
-  {
-    id: "demo-tide",
-    title: "潮汐",
-    artist: "林川",
-    sourceLabel: "内置演示",
-    kind: "demo",
-    src: sample("tide", "tide.m4a"),
-    duration: 161,
-    peaks: TIDE_PEAKS,
-    cover: art("tide.png"),
-    demo: true,
-  },
-  {
-    id: "demo-garden",
-    title: "林间来信",
-    artist: "小满",
-    sourceLabel: "内置演示",
-    kind: "demo",
-    src: sample("garden", "garden.m4a"),
-    duration: 185,
-    peaks: GARDEN_PEAKS,
-    cover: art("garden.png"),
-    demo: true,
-  },
-];
-
-/** Restored HTTP direct links become normal library tracks with a synthetic waveform. */
-function initialTracksFromPlaylistBoot(
-  boot: ReturnType<typeof loadPlaylistStore>,
-): Track[] {
-  const known = new Set(DEMO_TRACKS.map((track) => track.id));
-  const extra: Track[] = [];
-  boot.tracks.forEach((saved) => {
-    if (known.has(saved.id)) return;
-    known.add(saved.id);
-    extra.push({
-      id: saved.id,
-      title: saved.title,
-      artist: saved.artist,
-      sourceLabel: saved.sourceLabel,
-      kind: "http",
-      src: saved.src,
-      duration: saved.duration,
-      peaks: makePeaks(hashStringSeed(saved.id)),
-      video: saved.video,
-    });
-  });
-  return [...DEMO_TRACKS, ...extra];
+/** Playlist storage already deduplicates direct links by id. */
+function initialTracksFromPlaylistBoot(boot: ReturnType<typeof loadPlaylistStore>): Track[] {
+  return boot.tracks.map((track) => ({
+    ...track,
+    kind: "http",
+    peaks: makePeaks(hashStringSeed(track.id)),
+  }));
 }
 
 /** Next effective queue neighbor after removing tracks; null when none remain. */
@@ -707,7 +631,7 @@ function shareTrack(item: Item): Track {
   };
 }
 
-function SourceBadge({ kind, demo, label }: { kind: SourceKind; demo?: boolean; label?: string }) {
+function SourceBadge({ kind, label }: { kind: SourceKind; label?: string }) {
   if (kind === "nas") return <span className="ty-badge ty-badge-local"><HardDrive size={11}/> NAS</span>;
   if (label === "网盘缓存")
     return (
@@ -735,12 +659,6 @@ function SourceBadge({ kind, demo, label }: { kind: SourceKind; demo?: boolean; 
         <LinkSimple size={11} weight="bold" /> 链接
       </span>
     );
-  if (kind === "demo" || demo)
-    return (
-      <span className="ty-badge ty-badge-demo">
-        <Cloud size={11} weight="fill" /> 内置演示
-      </span>
-    );
   return (
     <span className="ty-badge ty-badge-baidu">
       <Cloud size={11} weight="fill" /> 百度网盘
@@ -760,17 +678,6 @@ function TrackThumb({ track, size = 46 }: { track: Track; size?: number }) {
       />
     );
   }
-  if (track.id === "demo-evening") {
-    return (
-      <img
-        className="ty-thumb-img ty-thumb-disc"
-        src={art("disc.png")}
-        alt=""
-        style={{ width: size, height: size }}
-        draggable={false}
-      />
-    );
-  }
   return (
     <span className="ty-thumb-fallback" style={{ width: size, height: size }}>
       <MusicNotes size={size * 0.42} weight="fill" />
@@ -778,10 +685,10 @@ function TrackThumb({ track, size = 46 }: { track: Track; size?: number }) {
   );
 }
 
-function DiscArt({ track, spinning }: { track: Track; spinning: boolean }) {
+function DiscArt({ track, spinning }: { track: Track | null; spinning: boolean }) {
   const [discFailed, setDiscFailed] = useState(false);
   const [coverFailed, setCoverFailed] = useState(false);
-  const showCustomCover = Boolean(track.cover) && !coverFailed;
+  const showCustomCover = track?.cover && !coverFailed;
   return (
     <div className={`ty-disc${spinning ? " is-spinning" : ""}`}>
       {!discFailed ? (
@@ -803,7 +710,7 @@ function DiscArt({ track, spinning }: { track: Track; spinning: boolean }) {
           draggable={false}
           onError={() => setCoverFailed(true)}
         />
-      ) : track.id === "demo-evening" ? null : (
+      ) : (
         <span className="ty-disc-cover ty-disc-cover-fallback">
           <MusicNotes size={72} weight="fill" />
         </span>
@@ -980,7 +887,7 @@ interface NasHost {
   catalog: {id: string; title: string; folder: string; video: boolean}[];
   refresh: () => Promise<void>;
   render: (player: {
-    current: Track; tracks: Track[]; queue: Track[]; playlists: Playlist[];
+    current: Track | null; tracks: Track[]; queue: Track[]; playlists: Playlist[];
     playing: boolean; time: number; rate: number; playMode: PlayMode;
     favorites: Set<string>; favorite: (id: string) => void;
     openLibrary: () => void; openPlaylists: () => void; add: () => void;
@@ -1009,7 +916,13 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   const playlistBoot = playlistBootRef.current;
 
   const [tracks, setTracks] = useState<Track[]>(() => [...initialTracksFromPlaylistBoot(playlistBoot), ...nasTracks(fnos?.catalog ?? [])]);
-  const [currentId, setCurrentId] = useState<string>(DEMO_TRACKS[0].id);
+  const [selectedId, setSelectedId] = useState(tracks[0]?.id ?? "");
+  // Restored imports may arrive after mount. Keep playback and the UI on the same track.
+  const current = useMemo<Track | null>(
+    () => tracks.find((t) => t.id === selectedId) ?? tracks[0] ?? null,
+    [tracks, selectedId],
+  );
+  const currentId = current?.id ?? "";
   const [favorites, setFavorites] = useState<Set<string>>(() => {
     if (fnos) {
       try {
@@ -1017,12 +930,12 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         if (Array.isArray(ids)) return new Set(ids.filter(id => tracks.some(t => t.id === id)));
       } catch { /* Browser storage is optional. */ }
     }
-    return new Set(["demo-evening"]);
+    return new Set<string>();
   });
   useEffect(() => {
     if (!onNas) return;
     try {
-      localStorage.setItem("ty-fnos-favorites", JSON.stringify([...favorites].filter(id => /^(demo-|nas-)/.test(id))));
+      localStorage.setItem("ty-fnos-favorites", JSON.stringify([...favorites].filter(id => id.startsWith("nas-"))));
     } catch { /* Private browsing. */ }
   }, [favorites]);
   const catalog = fnos?.catalog;
@@ -1035,7 +948,9 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       const existing = new Map(prev.map(t => [t.id, t]));
       return [...prev.filter(t => t.kind !== "nas"), ...entries.map(t => existing.get(t.id) ?? t)];
     });
-    if (currentId.startsWith("nas-") && !entries.some(t => t.id === currentId)) setCurrentId(DEMO_TRACKS[0].id);
+    if (currentId.startsWith("nas-")) {
+      setSelectedId(entries.some(t => t.id === currentId) ? currentId : "");
+    }
   }, [catalog, currentId]);
   const background = fnos?.background ?? false;
   const handoff = useRef<{id: string; position: number} | null>(null);
@@ -1043,8 +958,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
   const [mode, setMode] = useState<Mode>("listen");
   const [playing, setPlaying] = useState(false);
-  const [time, setTime] = useState(INITIAL_TIME);
-  const [duration, setDuration] = useState(DEMO_TRACKS[0].duration);
+  const [time, setTime] = useState(0);
+  const [duration, setDuration] = useState(0);
   const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
   const [rate, setRate] = useState(1);
@@ -1221,25 +1136,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   currentIdRef.current = currentId;
   const tracksRefForError = useRef<Track[]>(tracks);
   tracksRefForError.current = tracks;
-  const initialSeekPendingRef = useRef(true);
-
-  const EMPTY_TRACK: Track = useMemo(
-    () => ({
-      id: "__empty__",
-      title: "还没有曲目",
-      artist: "从媒体库添加音乐",
-      sourceLabel: "",
-      kind: "demo",
-      src: "",
-      duration: 0,
-      peaks: EVENING_PEAKS,
-    }),
-    [],
-  );
-  const current = useMemo(
-    () => tracks.find((t) => t.id === currentId) ?? tracks[0] ?? EMPTY_TRACK,
-    [tracks, currentId, EMPTY_TRACK],
-  );
 
   const playlists = playlistStore.playlists;
   const activePlaylist = playlists.find((p) => p.id === activePlaylistId) ?? null;
@@ -1290,7 +1186,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     const existing = new Set(tracks.map((t) => t.id));
     return queue.trackIds.filter((id) => !existing.has(id)).length;
   }, [queue, tracks]);
-  const hasCurrentTrack = current.id !== "__empty__";
   const queueTracksRef = useRef(queueTracks);
   queueTracksRef.current = queueTracks;
   const playlistsRef = useRef(playlists);
@@ -1389,7 +1284,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
    * disconnect, account rotation and a confirmed-not-connected state all go
    * through here: invalidate in-flight requests, stop login polling, drop the
    * old directory tree and every baidu track/favorite, and — only when the
-   * current track is baidu — stop it and return to a built-in demo. Other
+   * current track is baidu — stop it and clear the selection. Other
    * sources keep their tracks, favorites and progress.
    */
   const resetBaiduSession = useCallback((authMessage = "") => {
@@ -1427,9 +1322,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       );
     }
 
-    // Stop a currently playing baidu track and fall back to the built-in demo
-    // (or the next non-baidu track). Switching current id detaches the media
-    // element through the shared playback effect; other sources are untouched.
     const currentTrack = tracksRefForError.current.find((t) => t.id === currentIdRef.current);
     if (currentTrack?.kind === "baidu") {
       playIntentRef.current = false;
@@ -1439,11 +1331,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       pendingPlayRef.current = null;
       setPlayLimit(null);
       applyQueue(null);
-      const fallback =
-        tracksRefForError.current.find((t) => t.kind === "demo") ??
-        tracksRefForError.current.find((t) => t.kind !== "baidu") ??
-        null;
-      setCurrentId(fallback ? fallback.id : "");
+      setSelectedId("");
     }
 
     const disconnected: BaiduStatus | null = baiduStatusRef.current
@@ -1799,13 +1687,13 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   // One persistent playsInline media element: switching 只听/视频 never reloads.
   useEffect(() => {
     const el = audioRef.current;
-    if (!el || !current) return;
+    if (!el) return;
     setLoadError(null);
     setPlaying(false);
     setTime(0);
-    setDuration(current.duration || 0);
-    if (!current.src) {
-      // Empty queue placeholder: detach the media element without errors.
+    setDuration(current?.duration ?? 0);
+    if (!current?.src) {
+      // An empty library must leave the media element detached.
       playIntentRef.current = false;
       el.removeAttribute("src");
       el.load();
@@ -1819,16 +1707,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     el.load();
 
     const onLoadedMetadata = () => {
-      // 01:32 is only the designed paused frame on the very first open;
-      // every later selection (including switching back) starts at zero.
-      if (initialSeekPendingRef.current) {
-        initialSeekPendingRef.current = false;
-        try {
-          if (current.id === "demo-evening") el.currentTime = INITIAL_TIME;
-        } catch {
-          /* seek not ready yet; appearance-only position */
-        }
-      }
       if (handoff.current?.id === current.id) {
         el.currentTime = handoff.current.position;
         handoff.current = null;
@@ -2017,16 +1895,10 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   };
 
   const startNewSchedule = useCallback(() => {
-    const base = hasCurrentTrack ? current : tracks[0] ?? null;
-    setDraft(
-      makeDefaultDraft(
-        Date.now(),
-        base ? { id: base.id, title: base.title, artist: base.artist } : null,
-      ),
-    );
+    setDraft(makeDefaultDraft(Date.now(), current));
     setEditorId("new");
     setConfirmDeleteId(null);
-  }, [current, hasCurrentTrack, tracks]);
+  }, [current]);
 
   const openTimer = () => {
     setNow(Date.now());
@@ -2067,9 +1939,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       if (!prev) return prev;
       const next: ScheduleDraft = { ...prev, action };
       if (action === "play-track" && (!prev.trackId || !trackIds.has(prev.trackId))) {
-        const fallback = hasCurrentTrack ? current : tracks[0];
-        next.trackId = fallback?.id ?? "";
-        next.trackTitle = fallback ? `${fallback.title} · ${fallback.artist}` : "";
+        next.trackId = currentId;
+        next.trackTitle = current ? `${current.title} · ${current.artist}` : "";
       }
       if (
         action === "play-playlist" &&
@@ -2324,7 +2195,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           note: extraNote,
         };
         playIntentRef.current = true;
-        setCurrentId(track.id);
+        setSelectedId(track.id);
         return true;
       };
 
@@ -2546,7 +2417,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         return;
       }
       playIntentRef.current = autoplay;
-      setCurrentId(id);
+      setSelectedId(id);
     },
     [applyQueue, handlePlay, setPlayLimit],
   );
@@ -3033,7 +2904,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           void handlePlayRef.current();
         } else {
           playIntentRef.current = true;
-          setCurrentId(first.id);
+          setSelectedId(first.id);
         }
         showToast(`已添加 ${fresh.length} 首`, first.title);
       }
@@ -3211,11 +3082,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       // Clearing the snapshot also drops the playlist scope; never reset the
       // active playlist directly, or the queue and playlist UI drift apart.
       applyQueue(null);
-      const fallback =
-        tracksRefForError.current.find((t) => t.kind === "demo") ??
-        tracksRefForError.current.find((t) => !ids.has(t.id)) ??
-        null;
-      setCurrentId(fallback ? fallback.id : "");
+      setSelectedId("");
     }
   }, [applyQueue, setPlayLimit]);
 
@@ -3681,18 +3548,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     addTracks([track]);
   };
 
-  const addBaiduSample = (sample: Track) => {
-    const existing = tracks.some((t) => t.id === sample.id);
-    if (!existing) {
-      setTracks((prev) => [...prev, sample]);
-    }
-    setSheet(null);
-    // Reuse the library play path: leaves any playlist scope and clears the
-    // pending intent plus play limit.
-    playFromLibrary(sample.id);
-    showToast("已加入内置演示", sample.title);
-  };
-
   /* ------------------------------ output devices --------------------------- */
 
   type OutputSinkElement = HTMLVideoElement & {
@@ -4098,7 +3953,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         if (detectedVideo && !t.video) {
           next.video = true;
           changed = true;
-        } else if (!detectedVideo && t.video && !t.demo) {
+        } else if (!detectedVideo && t.video) {
           next.video = false;
           changed = true;
         }
@@ -4271,10 +4126,10 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         queueNeighbor ??
         (next.length > 0 ? next[Math.min(Math.max(idx, 0), next.length - 1)].id : "");
       if (fallbackId) {
-        setCurrentId(fallbackId);
+        setSelectedId(fallbackId);
       } else {
         // Queue emptied: stop the shared element and clear stale state.
-        setCurrentId("");
+        setSelectedId("");
         setPlaying(false);
         const el = audioRef.current;
         if (el) {
@@ -4477,7 +4332,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           ) : (
             <DiscArt track={current} spinning={playing} />
           )}
-          {mode === "video" && !current?.video ? (
+          {mode === "video" && current && !current.video ? (
             <div className="ty-audio-only-hint">
               <MusicNotes size={22} weight="fill" />
               <span>纯音频作品 · 暂无画面</span>
@@ -4488,37 +4343,41 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         {/* Title row */}
         <div className="ty-title-row">
           <h1 className="ty-title" data-testid="track-title">
-            {current.title}
+            {current?.title ?? "还没有曲目"}
           </h1>
-          <button
-            type="button"
-            className={`ty-heart${favorites.has(current.id) ? " is-fav" : ""}`}
-            aria-label={favorites.has(current.id) ? "取消收藏" : "收藏"}
-            aria-pressed={favorites.has(current.id)}
-            onClick={() => toggleFavorite(current.id)}
-          >
-            <Heart size={29} weight={favorites.has(current.id) ? "fill" : "regular"} />
-          </button>
+          {current && (
+            <button
+              type="button"
+              className={`ty-heart${favorites.has(current.id) ? " is-fav" : ""}`}
+              aria-label={favorites.has(current.id) ? "取消收藏" : "收藏"}
+              aria-pressed={favorites.has(current.id)}
+              onClick={() => toggleFavorite(current.id)}
+            >
+              <Heart size={29} weight={favorites.has(current.id) ? "fill" : "regular"} />
+            </button>
+          )}
         </div>
         <p
           className="ty-subtitle"
           role="button"
           tabIndex={0}
-          aria-label={hasCurrentTrack ? "查看曲目详情" : "打开媒体库"}
+          aria-label={current ? "查看曲目详情" : "从媒体库添加音视频"}
           style={{ cursor: "pointer" }}
           onClick={() => {
             keyboard.hide();
-            setSheet(hasCurrentTrack ? "details" : "library");
+            setSheet(current ? "details" : "library");
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
               keyboard.hide();
-              setSheet(hasCurrentTrack ? "details" : "library");
+              setSheet(current ? "details" : "library");
             }
           }}
         >
-          {current.kind === "local" || current.kind in shareLabels ? (
+          {!current ? (
+            <span>从媒体库添加音视频</span>
+          ) : current.kind === "local" || current.kind in shareLabels ? (
             <>
               <HardDrive size={19} weight="fill" className="ty-sub-cloud" />
               <span>{current.sourceLabel}</span>
@@ -4532,15 +4391,19 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
             <>
               <span>{current.artist}</span>
               <span className="ty-dot">·</span>
-              <Cloud size={19} weight={current.kind === "demo" ? "regular" : "fill"} className="ty-sub-cloud" />
-              <span>{current.kind === "demo" ? "内置演示" : current.sourceLabel}</span>
+              <Cloud size={19} weight="fill" className="ty-sub-cloud" />
+              <span>{current.sourceLabel}</span>
             </>
           )}
         </p>
 
         {/* Waveform */}
         <div className="ty-wave-row">
-          <Waveform peaks={current.peaks} duration={displayedDuration} time={time} onSeek={seekTo} />
+          {current ? (
+            <Waveform peaks={current.peaks} duration={displayedDuration} time={time} onSeek={seekTo} />
+          ) : (
+            <span className="ty-empty-progress" />
+          )}
         </div>
         <div className="ty-times">
           <span className="ty-time-current">{formatTime(time)}</span>
@@ -4588,19 +4451,19 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
             )}
             {playMode !== "normal" ? <span className="ty-dot-mark" /> : null}
           </button>
-          <button type="button" className="ty-ctl ty-skip" aria-label="上一首" onClick={goPrev}>
+          <button type="button" className="ty-ctl ty-skip" disabled={!queueTracks.length} aria-label="上一首" onClick={goPrev}>
             <SkipBack size={31} weight="fill" />
           </button>
           <button
             type="button"
             className="ty-play"
-            aria-label={playing ? "暂停" : "播放"}
-            onClick={togglePlay}
+            aria-label={!current ? "添加音视频" : playing ? "暂停" : "播放"}
+            onClick={current ? togglePlay : () => openSheet("add")}
             data-testid="play-toggle"
           >
-            {playing ? <Pause size={34} weight="fill" /> : <Play size={33} weight="fill" className="ty-play-glyph" />}
+            {!current ? <Plus size={34} weight="bold" /> : playing ? <Pause size={34} weight="fill" /> : <Play size={33} weight="fill" className="ty-play-glyph" />}
           </button>
-          <button type="button" className="ty-ctl ty-skip" aria-label="下一首" onClick={() => goNext(false)}>
+          <button type="button" className="ty-ctl ty-skip" disabled={!queueTracks.length} aria-label="下一首" onClick={() => goNext(false)}>
             <SkipForward size={31} weight="fill" />
           </button>
           <button type="button" className="ty-ctl ty-queue" aria-label="播放队列" onClick={() => openSheet("queue")}>
@@ -4694,7 +4557,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       {/* ============================== Sheets ============================== */}
 
       {/* Library */}
-      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description={onNas ? "NAS 曲库、内置作品、本地文件与分享链接" : isNativeApp ? "内置演示、本地文件、HTTPS 直链与分享作品" : "内置演示、本地文件、百度网盘、分享作品与 HTTP 直链"}>
+      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description={onNas ? "NAS 曲库、本地文件与分享链接" : isNativeApp ? "本地文件、HTTPS 直链与分享作品" : "本地文件、百度网盘、分享作品与 HTTP 直链"}>
         <button type="button" className="sheet-close" aria-label="关闭媒体库" onClick={() => { keyboard.hide(); setSheet(null); }}><X size={18}/></button>
               <div className="ty-sheet-search">
           <MagnifyingGlass size={17} />
@@ -4794,7 +4657,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
                       >
                         <Heart size={18} weight={favorites.has(t.id) ? "fill" : "regular"} />
                       </button>
-                      {t.kind !== "demo" && t.kind !== "nas" ? (
+                      {t.kind !== "nas" ? (
                         <button type="button" className="ty-row-del" aria-label={`移除 ${t.title}`} onClick={() => removeTrack(t.id)}>
                           <Trash size={17} />
                         </button>
@@ -4806,7 +4669,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
               {visibleTracks.length === 0 ? (
                 <li className="ty-empty">
                   <MusicNotes size={26} />
-                  <span>{filter === "fav" ? "还没有收藏的作品" : "没有匹配的作品"}</span>
+                  <span>{libraryQuery.trim() ? "没有匹配的作品" : filter === "fav" ? "还没有收藏的作品" : "从上方选择来源，添加音视频"}</span>
                 </li>
               ) : null}
             </ul>
@@ -5125,14 +4988,14 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
                   </p>
                 </div>
 
-                <details className="ty-baidu-samples ty-dev-auth" open={showOAuthDirect || undefined}>
+                <details className="ty-dev-auth" open={showOAuthDirect || undefined}>
                   <summary>
                     <Cloud size={18} weight="fill" />
-                    <span className="ty-demo-summary-text">
+                    <span className="ty-auth-summary-text">
                       <strong>开发者授权 · 百度网盘应用</strong>
                       <p>已有百度网盘开放平台应用时可用。</p>
                     </span>
-                    <CaretRight size={16} weight="bold" className="ty-demo-chevron" />
+                    <CaretRight size={16} weight="bold" className="ty-auth-chevron" />
                   </summary>
                   <div className="ty-dev-auth-body">
             {baiduAuthMessage || baiduStatus?.error ? (
@@ -5209,32 +5072,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
                     </button>
                   </div>
                 ) : null}
-
-                {/* Built-in samples are a separate, collapsible section. */}
-                <details className="ty-baidu-samples">
-                  <summary>
-                    <MusicNotes size={18} weight="fill" />
-                    <span className="ty-demo-summary-text">
-                      <strong>内置演示曲目 · 3 首样例</strong>
-                      <p>无需连接网盘，可直接试听示意波形。</p>
-                    </span>
-                    <CaretRight size={16} weight="bold" className="ty-demo-chevron" />
-                  </summary>
-                  <ul className="ty-sample-list">
-                    {DEMO_TRACKS.map((t) => (
-                      <li key={t.id}>
-                        <button type="button" className="ty-sample-row" onClick={() => addBaiduSample(t)}>
-                          <TrackThumb track={t} size={42} />
-                          <span className="ty-track-meta">
-                            <span className="ty-track-title">{t.title}</span>
-                            <span className="ty-track-sub">{t.artist} · {formatTime(t.duration)} · 内置演示</span>
-                          </span>
-                          <span className="ty-add-mini"><Play size={15} weight="fill" /></span>
-                        </button>
-                      </li>
-                    ))}
-                  </ul>
-                </details>
               </>
             ) : (
               /* ---- Connected: roots / folder browser ---- */
@@ -5426,11 +5263,13 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
             <span className="ty-action-text"><strong>添加资源</strong><small>{isNativeApp ? "本地文件、分享作品或 HTTPS 直链" : "本地文件、百度网盘、分享作品或 HTTP 直链"}</small></span>
             <CaretRight size={17} />
           </button>
-          <button type="button" className="ty-action-row" onClick={() => setSheet("details")}>
-            <span className="ty-action-icon"><Info size={20} /></span>
-            <span className="ty-action-text"><strong>曲目详情</strong><small>来源、时长与演示标识</small></span>
-            <CaretRight size={17} />
-          </button>
+          {current && (
+            <button type="button" className="ty-action-row" onClick={() => setSheet("details")}>
+              <span className="ty-action-icon"><Info size={20} /></span>
+              <span className="ty-action-text"><strong>曲目详情</strong><small>来源、类型与时长</small></span>
+              <CaretRight size={17} />
+            </button>
+          )}
           <button type="button" className="ty-action-row" onClick={() => setSheet("queue")}>
             <span className="ty-action-icon"><ListChecks size={20} /></span>
             <span className="ty-action-text"><strong>播放队列</strong><small>{queueTracks.length} 首作品</small></span>
@@ -5445,54 +5284,50 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       </BottomSheet>
 
       {/* Details */}
-      <BottomSheet open={sheet === "details"} onOpenChange={(o) => setSheet(o ? "details" : null)} title="曲目详情">
-        <div className="ty-detail-head">
-          <TrackThumb track={current} size={72} />
-          <div className="ty-detail-meta">
-            <strong>{current.title}</strong>
-            <span>{current.artist}</span>
-            <SourceBadge kind={current.kind} demo={current.demo} label={current.sourceLabel} />
-          </div>
-        </div>
-        <dl className="ty-detail-grid">
-          <div><dt>时长</dt><dd>{formatTime(displayedDuration)}</dd></div>
-          <div><dt>类型</dt><dd>{current.video ? "音乐视频" : "音频"}</dd></div>
-          <div><dt>来源</dt><dd>{current.sourceLabel}</dd></div>
-          <div><dt>波形</dt><dd>示意波形</dd></div>
-        </dl>
-        {current.demo ? (
-          <div className="ty-demo-banner ty-detail-demo">
-            <Info size={17} />
-            <div><strong>内置演示内容</strong><p>当前播放的是内置演示样例（本地素材与示意波形），不是网盘文件。</p></div>
-          </div>
-        ) : null}
-        {current.kind === "baidu" ? (
-          <div className="ty-demo-banner ty-detail-demo ty-baidu-detail">
-            <Cloud size={17} weight="fill" />
-            <div>
-              <strong>百度网盘 · 真实曲目</strong>
-              <p className="ty-baidu-detail-path">{current.baiduPath ?? current.sourceLabel}</p>
-              {current.sizeLabel ? <p>文件大小：{current.sizeLabel}。</p> : null}
+      {current && (
+        <BottomSheet open={sheet === "details"} onOpenChange={(o) => setSheet(o ? "details" : null)} title="曲目详情">
+          <div className="ty-detail-head">
+            <TrackThumb track={current} size={72} />
+            <div className="ty-detail-meta">
+              <strong>{current.title}</strong>
+              <span>{current.artist}</span>
+              <SourceBadge kind={current.kind} label={current.sourceLabel} />
             </div>
           </div>
-        ) : null}
-        {current.sizeLabel && current.kind !== "baidu" ? (
-          <p className="ty-sheet-note">
-            文件大小：{current.sizeLabel}。
-            {current.kind in shareLabels
-              ? "已保存到本机，移除曲目将同时删除下载。"
-              : current.syncPath
-                ? "同步文件夹的副本保存在本机浏览器存储中，移除曲目不会删除源文件。"
-                : "文件只在本机播放，刷新后需重新选择。"}
-          </p>
-        ) : null}
-        <div className="ty-detail-actions">
-          <button type="button" className="ty-soft-block" onClick={retryCurrent}><ArrowCounterClockwise size={16} /> 重新加载</button>
-          <button type="button" className="ty-soft-block" onClick={() => toggleFavorite(current.id)}>
-            <Heart size={16} weight={favorites.has(current.id) ? "fill" : "regular"} /> {favorites.has(current.id) ? "取消收藏" : "加入收藏"}
-          </button>
-        </div>
-      </BottomSheet>
+          <dl className="ty-detail-grid">
+            <div><dt>时长</dt><dd>{formatTime(displayedDuration)}</dd></div>
+            <div><dt>类型</dt><dd>{current.video ? "音乐视频" : "音频"}</dd></div>
+            <div><dt>来源</dt><dd>{current.sourceLabel}</dd></div>
+            <div><dt>波形</dt><dd>示意波形</dd></div>
+          </dl>
+          {current.kind === "baidu" ? (
+            <div className="ty-baidu-detail">
+              <Cloud size={17} weight="fill" />
+              <div>
+                <strong>百度网盘</strong>
+                <p className="ty-baidu-detail-path">{current.baiduPath ?? current.sourceLabel}</p>
+                {current.sizeLabel ? <p>文件大小：{current.sizeLabel}。</p> : null}
+              </div>
+            </div>
+          ) : null}
+          {current.sizeLabel && current.kind !== "baidu" ? (
+            <p className="ty-sheet-note">
+              文件大小：{current.sizeLabel}。
+              {current.kind in shareLabels
+                ? "已保存到本机，移除曲目将同时删除下载。"
+                : current.syncPath
+                  ? "同步文件夹的副本保存在本机浏览器存储中，移除曲目不会删除源文件。"
+                  : "文件只在本机播放，刷新后需重新选择。"}
+            </p>
+          ) : null}
+          <div className="ty-detail-actions">
+            <button type="button" className="ty-soft-block" onClick={retryCurrent}><ArrowCounterClockwise size={16} /> 重新加载</button>
+            <button type="button" className="ty-soft-block" onClick={() => toggleFavorite(current.id)}>
+              <Heart size={16} weight={favorites.has(current.id) ? "fill" : "regular"} /> {favorites.has(current.id) ? "取消收藏" : "加入收藏"}
+            </button>
+          </div>
+        </BottomSheet>
+      )}
 
       {/* Timer */}
       <BottomSheet
@@ -6746,7 +6581,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           </MobileScroll>
         </div>
         <p className="ty-sheet-note">
-          <Info size={13} /> {onNas ? "歌单保存在此浏览器。NAS 曲目与内置作品可用于后台计划，手动导入的文件仅本次有效。" : "歌单保存在本机：内置演示与可恢复的直链刷新后保留；本地文件、百度网盘等仅本次有效。"}
+          <Info size={13} /> {onNas ? "歌单保存在此浏览器。NAS 曲目可用于后台计划，手动导入的文件仅本次有效。" : "歌单保存在本机。刷新后可恢复安全直链，本地文件和网盘曲目需要重新添加。"}
         </p>
       </BottomSheet>
 

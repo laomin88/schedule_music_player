@@ -20,9 +20,6 @@ for (const file of ['fnos/server.mjs', 'fnos/folders.mjs', 'fnos/audio.mjs', 'fn
 }
 cpSync(resolve(dir, '../../LICENSE'), resolve(app, 'LICENSE'));
 const player = resolve(dir, '../public/assets/player');
-for (const name of ['tide.m4a', 'garden.m4a', 'evening.mp4']) {
-  cpSync(resolve(player, name), resolve(app, name));
-}
 mkdirSync(resolve(app, 'ui/images'), { recursive: true });
 for (const size of [64, 256]) {
   const file = resolve(stage, size === 64 ? 'ICON.PNG' : 'ICON_256.PNG');
@@ -40,7 +37,7 @@ await build({
     },
   }], build: { outDir: resolve(app, 'www'), emptyOutDir: true },
 });
-for (const file of ['disc.png', 'bg.png', 'tide.png', 'garden.png']) {
+for (const file of ['disc.png', 'bg.png']) {
   cpSync(resolve(player, file), resolve(app, 'www/assets', file));
 }
 const version = /^version=(.+)$/m.exec(readFileSync(resolve(stage, 'manifest'), 'utf8'))[1];
