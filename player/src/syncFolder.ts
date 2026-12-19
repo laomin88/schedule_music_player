@@ -1,11 +1,11 @@
 /**
- * Local persistence for the "导入同步文件夹" (C) flow.
+ * Local persistence for the "导入同步文件夹" flow.
  *
- * Baidu's desktop client downloads/syncs files to the user's disk. The user
- * then picks that folder here; the browser keeps a private copy of each media
- * Blob in IndexedDB so a refresh on the same origin can restore the queue
- * without touching the source folder again. Nothing is uploaded and no
- * absolute path is ever sent anywhere.
+ * The user syncs or downloads media to a folder on their own disk, then picks
+ * that folder here; the browser keeps a private copy of each media Blob in
+ * IndexedDB so a refresh on the same origin can restore the queue without
+ * touching the source folder again. Nothing is uploaded and no absolute path
+ * is ever sent anywhere.
  */
 
 const DB_NAME = "tingyu-sync-folder";
@@ -63,14 +63,6 @@ function openDb(): Promise<IDBDatabase | null> {
     request.onerror = () => resolve(null);
     request.onblocked = () => resolve(null);
   });
-}
-
-/** Whether persistent browser storage can be opened at all. */
-export async function isSyncFolderStorageAvailable(): Promise<boolean> {
-  const db = await openDb();
-  if (!db) return false;
-  db.close();
-  return true;
 }
 
 /**
@@ -157,10 +149,16 @@ export async function saveSyncFolderFiles(
   }
 }
 
-/** All persisted copies, used once on mount to restore the same-origin queue. */
-export async function loadSyncFolderFiles(): Promise<SyncFolderRecord[]> {
+/**
+ * All persisted copies, used once on mount to restore the same-origin queue.
+ *
+ * Resolves null when persistent storage cannot be opened (so the caller can
+ * show the degraded hint), and an empty array when storage works but holds no
+ * copies. This single read replaces a probe-then-read pair.
+ */
+export async function loadSyncFolderFiles(): Promise<SyncFolderRecord[] | null> {
   const db = await openDb();
-  if (!db) return [];
+  if (!db) return null;
   try {
     return await new Promise<SyncFolderRecord[]>((resolve) => {
       const tx = db.transaction(STORE_NAME, "readonly");

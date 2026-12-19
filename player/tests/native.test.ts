@@ -1,11 +1,12 @@
 import { mediaFile } from "./media-fixture";
+import { expectEvenColumns } from "./player-helpers";
 import { expect, test, type Locator, type Page } from "@playwright/test";
 
 // Capacitor 独立移动入口（dist-native）触屏回归；由 playwright.native.config.ts 单独匹配。
 const MEDIA = "video.ty-shared-media";
 async function importLocalFiles(page: Page) {
   const files = ["晚风现场.mp4", "潮汐.m4a", "林间来信.m4a"].map(mediaFile);
-  await page.locator('input[type="file"]').setInputFiles(files);
+  await page.getByTestId("local-file-input").setInputFiles(files);
   await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "暂停");
   await page.getByTestId("play-toggle").tap();
   await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "播放");
@@ -262,14 +263,14 @@ test.describe("Capacitor 原生移动入口", () => {
   });
 });
 
-test("原生离线限制：网盘入口不触达本机服务，HTTP 直链强制 HTTPS，可切回本地文件", async ({ page }) => {
-  // 必须在 page.goto("/") 之前挂监听：原生入口挂载阶段就可能探测网盘状态。
-  const baiduRequests: string[] = [];
+test("原生入口不再提供网盘来源，HTTP 直链强制 HTTPS，本地文件页保留同步文件夹", async ({ page }) => {
+  // 必须在 page.goto("/") 之前挂监听：页面挂载阶段不应探测任何网盘状态。
+  const removedApiRequests: string[] = [];
   const plaintextRequests: string[] = [];
   page.on("request", (request) => {
     const url = request.url();
     if (url.includes("127.0.0.1:8787") || url.includes("localhost:8787") || url.includes("/api/baidu/")) {
-      baiduRequests.push(url);
+      removedApiRequests.push(url);
     }
     if (url.startsWith("http://example.com/")) {
       plaintextRequests.push(url);
@@ -282,10 +283,18 @@ test("原生离线限制：网盘入口不触达本机服务，HTTP 直链强制
   const library = page.getByRole("dialog", { name: "媒体库" });
   await expect(library).toBeVisible();
 
-  await library.getByRole("button", { name: /百度网盘/ }).tap();
+  // 来源卡片只剩本地文件与分享与链接，两列排布。
+  await expectEvenColumns(library.locator(".ty-source-grid .ty-source-card"));
+  await expect(library.getByText("百度网盘", { exact: true })).toHaveCount(0);
+  await expect(library.getByRole("button", { name: /百度网盘/ })).toHaveCount(0);
+
+  await library.locator(".ty-source-card", { hasText: "本地文件" }).tap();
   const addDialog = page.getByRole("dialog", { name: "添加音视频" });
   await expect(addDialog).toBeVisible();
-  await expect(addDialog.getByText(/移动端暂不支持本机网盘服务/)).toBeVisible();
+  await expectEvenColumns(addDialog.locator(".ty-tabs .ty-tab"));
+  await expect(addDialog.getByText("百度网盘", { exact: true })).toHaveCount(0);
+  await expect(addDialog.getByRole("button", { name: "选择本地音视频文件" })).toBeVisible();
+  await expect(addDialog.getByRole("button", { name: "导入同步文件夹", exact: true })).toBeVisible();
 
   await addDialog.getByRole("button", { name: "HTTPS 链接" }).tap();
   await addDialog.getByLabel("音视频直链").fill("http://example.com/test.mp3");
@@ -295,8 +304,9 @@ test("原生离线限制：网盘入口不触达本机服务，HTTP 直链强制
 
   await addDialog.getByRole("button", { name: "本地文件" }).tap();
   await expect(addDialog.getByRole("button", { name: "选择本地音视频文件" })).toBeVisible();
+  await expect(addDialog.getByRole("button", { name: "导入同步文件夹", exact: true })).toBeVisible();
 
-  expect(baiduRequests, "原生离线入口不应请求 8787 或 /api/baidu/ 网盘服务").toEqual([]);
+  expect(removedApiRequests, "原生入口不应请求 8787 或 /api/baidu/ 网盘服务").toEqual([]);
 });
 
 test("模拟系统分享收件箱，自动导入网易云音乐单曲并确认接收", async ({ page }, testInfo) => {

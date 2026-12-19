@@ -362,7 +362,7 @@ test("刷新恢复：歌单与 HTTPS 直链保留，本地文件成员被过滤�
   await library.getByRole("button", { name: /本地文件/ }).click();
   const add = page.getByRole("dialog", { name: "添加音视频" });
   await expect(add).toBeVisible();
-  await page.locator('input[type="file"]').setInputFiles(mediaFile("tide.m4a"));
+  await page.getByTestId("local-file-input").setInputFiles(mediaFile("tide.m4a"));
   await expect(page.getByTestId("bottom-sheet")).toHaveCount(0);
   await expect(page.getByTestId("track-title")).toHaveText("tide");
 
