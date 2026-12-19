@@ -525,6 +525,14 @@ test("未配置百度应用时给出唯一中文配置提示且不破坏面板",
   await installBaiduMock(context, { configured: false, connected: false, roots: [] });
   await page.goto("/");
   await openBaiduPanel(page);
+
+  // 未配置时 OAuth 面板收在「开发者授权」详情里，显式展开后断言隐藏提示。
+  const devAuth = page.locator("details.ty-dev-auth").first();
+  await expect(devAuth).toBeVisible();
+  const expanded = await devAuth.evaluate((el) => (el as HTMLDetailsElement).open);
+  // 详情内还嵌有「内置演示曲目」details，只点自己的直接 summary。
+  if (!expanded) await devAuth.locator("summary").first().click();
+
   const panel = page.locator(".ty-add-panel").first();
   // 标题与 <code>BAIDU_APP_KEY</code> 是两个节点，必须断言唯一标题本身。
   await expect(panel.getByText("尚未配置百度网盘应用", { exact: true })).toBeVisible();

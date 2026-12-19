@@ -7,6 +7,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
+import { BDPAN_PREFIX, createBdpanHandler } from "./bdpan.mjs";
 
 export const BAIDU_HOST = "127.0.0.1:8787";
 export const BAIDU_ORIGIN = `http://${BAIDU_HOST}`;
@@ -315,6 +316,8 @@ export function createBaiduHandler(options = {}) {
   const secretKey = options.secretKey ?? process.env.BAIDU_SECRET_KEY ?? "";
   const fetchImpl = options.fetchImpl ?? globalThis.fetch;
   const configured = Boolean(appKey && secretKey);
+  // B 方案（bdpan CLI 按需缓存）在同一 Host/Origin 防护之后挂载，独立于 OAuth。
+  const bdpanHandler = options.bdpanHandler ?? createBdpanHandler(options.bdpanOptions);
 
   // state -> { flow, expiresAt }；flowToken -> 一次性失败原因；
   // 私密 cookie 值 -> 会话。全部只存内存，进程结束即消失。
@@ -853,6 +856,15 @@ export function createBaiduHandler(options = {}) {
       const origin = req.headers.origin;
       if (origin && !ALLOWED_ORIGINS.has(origin)) {
         errorResponse(res, 403, "禁止跨站访问该接口。");
+        return;
+      }
+
+      // Host/Origin 已校验，B 方案（按需缓存）在同一来源约束下接管其命名空间。
+      if (
+        (req.url || "").split("?")[0] === BDPAN_PREFIX ||
+        (req.url || "").split("?")[0].startsWith(`${BDPAN_PREFIX}/`)
+      ) {
+        await bdpanHandler(req, res);
         return;
       }
 
