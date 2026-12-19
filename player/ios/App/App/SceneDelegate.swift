@@ -4,6 +4,7 @@ import Capacitor
 final class PlayerViewController: CAPBridgeViewController {
     override func capacitorDidLoad() {
         bridge?.registerPluginInstance(ShareImportPlugin())
+        bridge?.registerPluginInstance(SystemVolumePlugin())
         bridge?.registerPluginInstance(BluetoothAudioPlugin())
     }
 }
