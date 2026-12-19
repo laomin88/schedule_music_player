@@ -142,6 +142,8 @@ const nativeBluetooth = isNativeApp && Capacitor.isPluginAvailable("BluetoothAud
   ? registerPlugin<BluetoothAudio>("BluetoothAudio")
   : null;
 const isIOSApp = isNativeApp && Capacitor.getPlatform() === "ios";
+const isAndroidApp = isNativeApp && Capacitor.getPlatform() === "android";
+const usesSystemVolume = isIOSApp || isAndroidApp;
 
 const shareLabels = { douyin: "抖音", xiaohongshu: "小红书", file: "系统分享" };
 const phaseLabels = { resolving: "正在解析作品…", downloading: "正在下载到本机…", saving: "正在保存…" };
@@ -924,10 +926,82 @@ function BluetoothAudioGuide({ canChooseOutput }: { canChooseOutput: boolean }) 
   );
 }
 
+type AndroidVolume = { index: number; min: number; max: number; fixed: boolean };
 const systemVolume = registerPlugin<{
   show(frame: { x: number; y: number; width: number; height: number; viewport: number }): Promise<void>;
   hide(): Promise<void>;
+  addListener(event: "volumeChanged", receive: (state: AndroidVolume | { unavailable: true }) => void): Promise<PluginListenerHandle>;
+  watch(): Promise<void>;
+  setVolume(options: { index: number }): Promise<void>;
 }>("SystemVolume");
+
+function VolumeRange({ value, min, max, muted = false, onChange }: {
+  value: number; min: number; max: number; muted?: boolean; onChange: (value: number) => void;
+}) {
+  const percent = muted ? 0 : Math.round((value - min) * 100 / (max - min));
+  return (
+    <>
+      <input
+        className="ty-volume-range"
+        type="range"
+        min={min}
+        max={max}
+        step={isAndroidApp ? 1 : 0.01}
+        value={muted ? min : value}
+        style={{ "--vol": `${percent}%` } as CSSProperties}
+        aria-label={isAndroidApp ? "系统媒体音量" : "播放器音量"}
+        aria-valuetext={`${percent}%`}
+        onChange={e => onChange(e.currentTarget.valueAsNumber)}
+      />
+      <span className="ty-volume-value">{muted ? "静音" : `${percent}%`}</span>
+    </>
+  );
+}
+
+function PlayerVolumeSlider({ media, muted, unmute }: {
+  media: HTMLMediaElement; muted: boolean; unmute: () => void;
+}) {
+  const [volume, setVolume] = useState(media.volume);
+  useEffect(() => {
+    const sync = () => setVolume(media.volume);
+    media.addEventListener("volumechange", sync);
+    return () => media.removeEventListener("volumechange", sync);
+  }, [media]);
+
+  return <VolumeRange min={0} max={1} value={volume} muted={muted} onChange={value => {
+    media.volume = value;
+    setVolume(media.volume);
+    if (value > 0) unmute();
+  }} />;
+}
+
+function AndroidVolumeSlider() {
+  const [level, setLevel] = useState<AndroidVolume | string>("正在读取系统音量…");
+  const fallback = "请用侧边按键调节系统音量";
+
+  useEffect(() => {
+    let disposed = false;
+    const listener = systemVolume.addListener("volumeChanged", state => {
+      if (disposed) return;
+      setLevel("unavailable" in state || state.max <= state.min || state.fixed
+        ? "请在系统或输出设备上调节音量" : state);
+    });
+    void listener.then(() => {
+      if (!disposed) return systemVolume.watch();
+    }).catch(() => setLevel(fallback));
+    return () => {
+      disposed = true;
+      void listener.then(handle => handle.remove()).catch(() => {});
+      void systemVolume.hide().catch(() => {});
+    };
+  }, []);
+
+  if (typeof level === "string") return <div className="ty-system-volume">{level}</div>;
+  return <VolumeRange min={level.min} max={level.max} value={level.index} onChange={index => {
+    setLevel({ ...level, index });
+    void systemVolume.setVolume({ index }).catch(() => setLevel(fallback));
+  }} />;
+}
 
 function IOSVolumeSlider() {
   const slot = useRef<HTMLDivElement>(null);
@@ -970,7 +1044,7 @@ function IOSVolumeSlider() {
     };
   }, []);
 
-  return <div ref={slot} className="ty-ios-volume">{hint}</div>;
+  return <div ref={slot} className="ty-system-volume">{hint}</div>;
 }
 
 /* ---------------------------------- app ----------------------------------- */
@@ -1045,7 +1119,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   const [playing, setPlaying] = useState(false);
   const [time, setTime] = useState(INITIAL_TIME);
   const [duration, setDuration] = useState(DEMO_TRACKS[0].duration);
-  const [volume, setVolume] = useState(0.9);
   const [muted, setMuted] = useState(false);
   const [rate, setRate] = useState(1);
   const [playMode, setPlayMode] = useState<PlayMode>("normal");
@@ -1814,7 +1887,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     el.src = current.src;
     el.defaultPlaybackRate = rate;
     el.playbackRate = rate;
-    if (!isIOSApp) el.volume = volume;
     el.muted = muted;
     el.load();
 
@@ -1856,9 +1928,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   useEffect(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (!isIOSApp) el.volume = volume;
     el.muted = muted;
-  }, [volume, muted]);
+  }, [muted]);
 
   // Cleanup object URLs on unmount.
   useEffect(() => {
@@ -6101,15 +6172,15 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         onOpenChange={(o) => setSheet(o ? "output" : null)}
         title="音频输出"
         description={onNas
-          ? "此处只控制本机。在顶部切换到 NAS 后台可设置 NAS 音箱。"
-          : isIOSApp
+          ? "滑块仅调节本机播放器音量。切换到 NAS 后台可设置 NAS 音箱。"
+          : usesSystemVolume
             ? (muted ? "听屿已静音。点左侧扬声器恢复声音。" : "播放时，滑块和侧边按键都可调节系统媒体音量。")
             : canRefreshOutputs
-              ? "从系统设置返回后，设备列表会自动刷新"
-              : outputPickerSupported ? "选择播放设备或跟随系统输出" : "音乐跟随系统输出"}
+              ? "滑块仅调节播放器音量。从系统设置返回后，设备列表会自动刷新。"
+              : outputPickerSupported ? "滑块仅调节播放器音量。可选择播放设备或跟随系统输出。" : "音乐跟随系统输出，滑块仅调节播放器音量。"}
         snap={0.82}
       >
-        <div className={`ty-volume-row${isIOSApp ? " is-system" : ""}`}>
+        <div className={`ty-volume-row${usesSystemVolume ? " is-system" : ""}`}>
           <button
             type="button"
             className="ty-volume-mute"
@@ -6119,25 +6190,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           >
             {muted ? <SpeakerSlash size={22} weight="fill" /> : <SpeakerHigh size={22} />}
           </button>
-          {isIOSApp ? <IOSVolumeSlider /> : (
-            <>
-              <input
-                className="ty-volume-range"
-                type="range"
-                min={0}
-                max={1}
-                step={0.01}
-                value={muted ? 0 : volume}
-                style={{ "--vol": `${muted ? 0 : Math.round(volume * 100)}%` } as CSSProperties}
-                aria-label="音量"
-                onChange={(e) => {
-                  const v = Number(e.target.value);
-                  setVolume(v);
-                  if (v > 0) setMuted(false);
-                }}
-              />
-              <span className="ty-volume-value">{muted ? "静音" : `${Math.round(volume * 100)}%`}</span>
-            </>
+          {isIOSApp ? <IOSVolumeSlider /> : isAndroidApp ? <AndroidVolumeSlider /> : audioRef.current && (
+            <PlayerVolumeSlider media={audioRef.current} muted={muted} unmute={() => setMuted(false)} />
           )}
         </div>
 

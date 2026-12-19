@@ -2437,7 +2437,7 @@ img {
   background: var(--ty-purple);
 }
 
-.ty-ios-volume {
+.ty-system-volume {
   flex: 1;
   height: 44px;
   display: flex;

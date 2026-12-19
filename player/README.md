@@ -16,6 +16,8 @@
 - iOS 使用[系统配件选择器](https://developer.apple.com/documentation/externalaccessory/eaaccessorymanager/showbluetoothaccessorypicker(withnamefilter:completion:))搜索广播 iAP 标识的蓝牙配件。「选择音频输出」打开系统播放目标选择器，当前输出随系统更新。普通蓝牙耳机首次配对可能需要进入系统蓝牙设置。
 - 普通网页仅能选择浏览器允许访问的音频输出。低功耗蓝牙配件的连接与音乐播放分开管理。[飞牛 NAS 版](fnos/README.md)使用 NAS 的蓝牙适配器。
 
+Android 和 iPhone 安装版打开「音频输出」时显示当前系统媒体音量。滑块调节系统音量，左侧扬声器只静音听屿。网页版和飞牛的「本机播放」只能读取播放器音量，默认不额外衰减。
+
 ## 分享导入
 
 - 在抖音或小红书打开系统分享面板，选择「听屿」。Android 会直接开始导入。iOS 显示「已接收」后，回到听屿即可自动导入。也可以通过系统分享单个音频或视频文件。
@@ -55,6 +57,8 @@ apksim android/app/build/outputs/apk/debug/app-debug.apk --instance tingyu-debug
 
 ### 验证与排查
 
+验证音量时，先在 Android 上调低媒体音量，再打开「输出与蓝牙」。确认百分比与系统档位一致，例如第 5 档、满档 15 档时显示 33%。分别用侧键和滑块调节，检查两边同步。关闭面板或切到后台后改变系统媒体音量，返回时应显示最新值。点静音不应改动系统档位。
+
 本机使用自动渲染时，切歌曾触发 `SIGPIPE` 并导致模拟器退出。上面的启动命令使用软件渲染，已验证连续切歌和暂停。声音输出仍需在真机上验证。
 
 看到听屿主界面后，打开播放队列并切歌。可在另一个终端执行以下命令。
@@ -70,8 +74,6 @@ apksim android/app/build/outputs/apk/debug/app-debug.apk --instance tingyu-debug
 若 WebView 白屏，检查日志中的 `Failed to load module script`。部分模拟器无法读取系统 MIME 表。调试包的 `DebugApplication` 检测到该异常时会启用备用映射，并记录 `TingyuDebug` 日志。发布包不含此处理。
 
 ## iOS
-
-iPhone 安装版在「输出与蓝牙」中使用系统媒体音量。点左侧扬声器只会静音或取消静音听屿，手机的媒体音量保持不变。
 
 音量回归需在真机进行，模拟器和浏览器的 iPhone 视口都无法验证系统音量。播放内置歌曲，打开「输出与蓝牙」，分别拖动滑块、按侧边音量键，确认滑块位置、右侧百分比和声音同步变化。在控制中心调整音量后返回，再检查一次。切歌或重新打开面板时，音量应保持当前系统值。
 
