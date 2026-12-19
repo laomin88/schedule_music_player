@@ -1,14 +1,16 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Alarm, ArrowClockwise, Headphones, Playlist, Bluetooth, CaretRight, Clock, ClockCounterClockwise, MusicNotes,
-  PencilSimple, Play, Plus, SpeakerHigh, Trash, Waveform, X, WarningCircle, MagnifyingGlass,
+  Alarm, ArrowClockwise, Headphones, Playlist, Bluetooth, CaretRight, Clock, ClockCounterClockwise,
+  PencilSimple, Play, Plus, SpeakerHigh, Trash, Waveform, X, WarningCircle,
 } from '@phosphor-icons/react';
 import { REPEAT_OPTIONS, WEEKDAY_LABELS, pad2, repeatLabel } from '../../src/schedule';
 import Prototype from '../../src/Prototype';
 import '../../src/prototype.css';
 import '../../src/native/native.css';
 import { Switch, Collection, LocalHandoff, RemoteControls, fromNAS, toNAS } from "./Player";
+import { Library, Search, match, useFolderPicker } from './Library';
+import { isCallback, finishFolderAccess } from './folderAccess';
 import './style.css';
 
 const disc = '/app/tingyu/assets/disc.png';
@@ -66,21 +68,16 @@ function Output({ status, info, busy, inspect, save, sample }) {
   </>;
 }
 
-function Search({ query, set }) {
-  return <div className="search"><MagnifyingGlass/><input type="search" placeholder="搜索曲名或文件夹" value={query} onChange={e => set(e.target.value)}/></div>;
-}
-const match = (track, q) => (track.title + ' ' + track.folder).toLowerCase().includes(q.trim().toLowerCase());
-
 const actions = {play:'指定曲目或歌单', 'play-current':'播放当前队列', pause:'暂停播放', stop:'停止播放', prev:'上一首', next:'下一首'};
 const planAction = item => item.action === 'pause' ? (item.pauseOnly ? 'pause' : 'stop')
   : item.action === 'play-playlist' ? 'play' : item.action;
 
-function Editor({ item, status, tracks, playlists, save, busy }) {
+function Editor({ item, selection, status, tracks, playlists, save, busy }) {
   const future = status.now + 600000;
   const date = new Date(future).toLocaleDateString('sv-SE', { timeZone: status.zone });
   const [time, setTime] = useState(item ? pad2(item.hour) + ':' + pad2(item.minute) : clock(future, status.zone));
   const [draft, update] = useState({ action: 'play', date, repeat: 'daily', weekdays: [1,2,3,4,5], ids: [],
-    durationMinutes: '', ...(item && { id: item.id, action: planAction(item), playlistName: item.playlistName,
+    durationMinutes: '', ...selection, ...(item && { id: item.id, action: planAction(item), playlistName: item.playlistName,
       date: item.date || date, repeat: item.repeat, weekdays: item.weekdays || [1,2,3,4,5],
       ids: item.ids, durationMinutes: item.durationMinutes ?? '' }) });
   const [query, set] = useState('');
@@ -118,7 +115,7 @@ function Editor({ item, status, tracks, playlists, save, busy }) {
         </select>
         <small>保存时复制曲目顺序。仅含内置作品和 NAS 曲目的歌单可用。</small>
       </label>}
-      {draft.playlistName && <small>已选歌单 · {draft.playlistName}</small>}
+      {draft.playlistName && <small>已选来源 · {draft.playlistName}</small>}
       <div className="spread"><b>按勾选顺序播放 · {draft.ids.length} 首</b>
         <button type="button" onClick={() => patch({playlistName:undefined, ids:draft.ids.length ? [] : visible.map(t => t.id)})}>{draft.ids.length ? '清空' : '全选当前列表'}</button>
       </div>
@@ -150,8 +147,9 @@ function App() {
   const [query, set] = useState('');
   const [busy, lock] = useState(false);
 
-  const [page, setPage] = useState(1);
-  function open(type, item) { show(type ? { type, item } : null); fail(''); }
+  const [folder, setFolder] = useState('');
+  function changeFolder(value) { setFolder(value); set(''); }
+  function open(type, item, selection) { show(type ? { type, item, selection } : null); fail(''); }
   function accept(s) { setStatus(prev => !prev || s.now >= prev.now ? s : prev); }
   useEffect(() => {
     async function poll() {
@@ -175,19 +173,23 @@ function App() {
     open(null);
   });
   const act = (route, body = {}) => work(async () => { accept(await api(route, body)); open(null); });
-  const refresh = async () => setLibrary(await api('refresh', {}));
+  async function refresh() {
+    const next = await api('refresh', {});
+    setLibrary(next);
+    return next;
+  }
+  const picker = useFolderPicker(refresh, changeFolder);
   const reload = () => work(refresh);
   const available = useMemo(() => new Map(library?.tracks.map(t => [t.id,t])), [library]);
   if (!status || !library) return <div className="fn-loading">{offline || error || '正在连接听屿…'}
     {(offline || error) && <button onClick={() => location.reload()}>重新连接</button>}</div>;
-  const { tracks, warnings } = library;
+  const { tracks } = library;
 
   const control = (action,value) => act('control',{action,value});
   const play = body => status.speaker ? act('play',body) : output();
   const { speaker, volume, schedules, playback, events, zone } = status;
   const current = playback.state === 'playing' || playback.state === 'connecting';
   const paused = playback.state === 'paused';
-  const filtered = tracks.filter(t => match(t, query));
   const title = id => available.get(id)?.title || '曲目已失效';
   const next = schedules.filter(s => s.next).sort((a,b) => a.next-b.next)[0];
   const render = player => {
@@ -197,8 +199,8 @@ function App() {
       open(null);
       setBackground(remote);
     }
-    function local(id) {
-      transfer([fromNAS(id)]);
+    function local(id, ids) {
+      transfer([fromNAS(id), ids ? 0 : undefined, undefined, ids?.map(fromNAS), ids ? 'normal' : undefined]);
       toggle(false);
     }
     const receive = () => work(async () => {
@@ -272,19 +274,9 @@ function App() {
             </div>
           </article>)}
         </>}
-        {tab === 1 && <>
-          <div className="spread"><small>共 {tracks.length} 首</small><button disabled={busy} onClick={reload}><ArrowClockwise/>刷新曲库</button></div>
-          <small>把音乐放进「应用共享 → tingyu → Music」，或在听屿设置中授权音乐目录后重启应用。</small>
-          {warnings.map((w, i) => <p role="alert" key={i}>{w}</p>)}
-          <Search query={query} set={q => { set(q); setPage(1); }}/>
-          {filtered.slice(0, page * 100).map(t => <article className="spread" key={t.id}><MusicNotes/>
-            <div className="details">{t.title}<small>{t.folder}</small></div>
-            <button aria-label={'本机播放 ' + t.title} title="本机播放" onClick={() => local(t.id)}><Headphones/></button>
-            <button aria-label={'NAS 播放 ' + t.title} title="NAS 播放" onClick={() => play({id:t.id})}><Play weight="fill"/></button>
-          </article>)}
-          {!filtered.length && <div className="empty">没有匹配的曲目</div>}
-          {filtered.length > page * 100 && <button onClick={() => setPage(page + 1)}>显示更多</button>}
-        </>}
+        {tab === 1 && <Library library={library} picker={picker} folder={folder} changeFolder={changeFolder}
+          query={query} search={set} busy={busy} reload={reload} local={local} play={play}
+          plan={selection => open('新建计划', undefined, selection)}/>}
         {tab === 2 && <>
           <small>可从本机歌单发起后台播放。仅支持 NAS 曲目与内置作品，不会上传本机文件。</small>
           {!playlists.length && <div className="empty"><Playlist/><h3>还没有歌单</h3><small>在本机播放的媒体库里创建歌单。</small></div>}
@@ -303,7 +295,7 @@ function App() {
       {modal.type === '蓝牙输出' ? <Output status={status} info={info} busy={busy} inspect={inspect} save={saveOutput} sample={(a,v) => saveOutput(a,v,true)}/>
         : modal.type === '删除计划' ? <><p>删除 {pad2(modal.item.hour)}:{pad2(modal.item.minute)} 的计划？音乐文件会保留。</p>
           <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => act('plan',{ op:'delete', id:modal.item.id })}>确认删除</button></footer></>
-        : <Editor playlists={playlists} item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}
+        : <Editor playlists={playlists} selection={modal.selection} item={modal.item} status={status} tracks={tracks} busy={busy} save={body => act('plan',body)}/>}
     </Modal>}
     </main></div>
     </>;
@@ -312,4 +304,5 @@ function App() {
     <Prototype fnos={{background,catalog:tracks,refresh,render}}/>
   </div></div>;
 }
-createRoot(document.getElementById('app')).render(<App/>);
+if (isCallback) finishFolderAccess();
+else createRoot(document.getElementById('app')).render(<App/>);

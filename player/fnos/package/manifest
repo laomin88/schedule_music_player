@@ -1,5 +1,7 @@
 appname=tingyu
-version=0.2.0
+version=0.2.1
+micro_app=true
+disable_authorization_path=false
 display_name=听屿
 desc=本机音视频播放器与 NAS 蓝牙后台播放。支持媒体库、歌单、收藏、播放队列、倍速和定时任务。仅限管理员访问。
 platform=x86

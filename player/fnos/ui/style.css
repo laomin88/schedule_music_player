@@ -168,3 +168,21 @@ html[data-fnos] .sheet-content > .ty-sheet-scroll { position:static; overflow:vi
 }
 .fn-song .fn-track i { width:46px; height:46px; border-radius:12px; flex-shrink:0 }
 .fn-controls .fn-seek button { font-size:13px; padding:8px 0 0 }
+
+.fn-library-tools,.fn-folder-actions { display:flex; align-items:center; flex-wrap:wrap; gap:6px; margin-bottom:9px }
+.fn-library-tools small { margin-right:auto }
+.fn-library-tools .fn-pick { background:#f2ebff; padding:9px 12px }
+.fn-library-tools .fn-pick:hover { background:#e9dcff }
+.fn-library-filters { display:grid; grid-template-columns:minmax(0, 2fr) minmax(0, 3fr); align-items:stretch; gap:10px; margin:14px 0 6px }
+.fn-library-filters .search { margin:0; min-width:0 }
+.fn-folders { display:flex; align-items:center; gap:7px; border:1px solid #dfd7f0; background:#fbfaff; color:#7743cf; padding:0 10px; border-radius:10px }
+#root .fn-folders select { flex:1; margin:0; border:0; padding:0; font-size:14px; color:#514264; min-height:40px; text-overflow:ellipsis; cursor:pointer }
+.fn-folder-actions { justify-content:space-between; margin-top:12px; padding:3px; border-radius:14px; background:#f7f3ff }
+.fn-folder-actions button { flex:1; white-space:nowrap }
+.fn-notice { margin-top:10px; font-size:13px; padding:10px 12px; background:#f6f1ff; color:#61399a; border-radius:12px; line-height:1.65 }
+@media(max-width:960px) {
+  .fn-library-filters { grid-template-columns:100% }
+  .fn-library-tools button,.fn-folder-actions button { padding:7px 4px; gap:4px; font-size:13px }
+  .fn-library-tools .fn-pick { padding:8px }
+  .fn-library-tools svg,.fn-folder-actions svg { font-size:17px }
+}

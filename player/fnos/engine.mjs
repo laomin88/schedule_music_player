@@ -10,7 +10,9 @@ export async function scan(roots, demo) {
   const files = new Map([['demo-tide', { id: 'demo-tide', title: '潮汐', folder: '听屿内置', path: demo }]]);
   const warnings = [];
   const visited = new Set();
-  async function visit(dir, root) {
+  const folders = [];
+  const names = new Set();
+  async function visit(dir, root, source) {
     if (visited.has(dir) || files.size > 5000) return;
     visited.add(dir);
     try {
@@ -20,10 +22,10 @@ export async function scan(roots, demo) {
         if (files.size > 5000) break;
         if (entry.name.startsWith('.') || entry.name.startsWith('@') || entry.isSymbolicLink()) continue;
         const path = join(dir, entry.name);
-        if (entry.isDirectory()) await visit(path, root);
+        if (entry.isDirectory()) await visit(path, root, source);
         else if (entry.isFile() && mediaType(path)) {
           const id = createHash('sha256').update(path).digest('hex');
-          files.set(id, { id, title: basename(path, extname(path)), folder: join(basename(root), relative(root, dir)), path });
+          files.set(id, { id, title: basename(path, extname(path)), folder: join(source.name, relative(root, dir)), rootId: source.id, path });
         }
       }
     } catch { warnings.push('无法读取目录 ' + basename(dir) + '，请检查授权。'); }
@@ -31,10 +33,17 @@ export async function scan(roots, demo) {
   for (const path of roots) {
     const root = await realpath(path).catch(() => null);
     if (!root || root === '/') warnings.push('音乐目录不可用，请检查应用共享和授权。');
-    else await visit(root, root);
+    else if (!visited.has(root)) {
+      let name = basename(root);
+      for (let i = 2; names.has(name); i++) name = basename(root) + ' (' + i + ')';
+      names.add(name);
+      const source = { id:createHash('sha256').update(root).digest('hex'), name };
+      folders.push(source);
+      await visit(root, root, source);
+    }
   }
   if (files.size > 5000) warnings.push('仅加载前 5000 个媒体文件，请缩小授权目录。');
-  return { files, warnings: warnings.slice(0, 4) };
+  return { files, folders, warnings: warnings.slice(0, 4) };
 }
 
 export function plan(input, files, previous, now) {
