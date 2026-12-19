@@ -72,13 +72,8 @@ body {
   -webkit-overflow-scrolling: touch;
 }
 
-.ty-sheet-scroll::after {
-  content: '';
-  display: block;
-  height: max(
-    0px,
-    calc(var(--native-safe-bottom) - var(--native-vv-bottom, 0px))
-  );
+.bottom-sheet .sheet-content {
+  padding-bottom: calc(24px + max(0px, var(--native-safe-bottom) - var(--native-vv-bottom)));
 }
 
 @media (orientation: landscape) {
@@ -88,4 +83,33 @@ body {
         var(--native-safe-bottom)
     );
   }
+}
+
+
+.ty-mode-switch {
+  height: max(42px, calc(37 * var(--u)));
+}
+
+.ty-mode-tab {
+  min-height: 34px;
+}
+
+.ty-icon-btn,
+.ty-ctl {
+  min-width: 36px;
+  min-height: 36px;
+}
+
+.ty-disc-slot {
+  width: min(90.5%, calc(356 * var(--u)));
+  left: 50%;
+  transform: translateX(-50%);
+}
+
+.ty-stage {
+  min-height: 640px;
+}
+
+.ty-root {
+  overflow-y: auto;
 }
