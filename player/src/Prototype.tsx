@@ -9,6 +9,7 @@ import {
 } from "react";
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { ackShare, importShare, listImports, removeImport, watchShares, type Item } from "./share/client";
+import { needsNasBuffer, waitForNasBuffer } from "./nasBuffer";
 import { extractShareUrl } from "./share/resolver";
 import type { Pending, Phase } from "./share/contracts";
 import WaveSurfer from "wavesurfer.js";
@@ -1120,6 +1121,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   const [toast, setToast] = useState<ToastData | null>(null);
 
   const audioRef = useRef<HTMLVideoElement | null>(null);
+  const bufferRef = useRef<AbortController | null>(null);
+  const [buffering, setBuffering] = useState(false);
   const outputBusyRef = useRef(false);
   const outputSeqRef = useRef(0);
   const outputSelectedAtRef = useRef(0);
@@ -1136,6 +1139,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   currentIdRef.current = currentId;
   const tracksRefForError = useRef<Track[]>(tracks);
   tracksRefForError.current = tracks;
+  const nasStream = onNas && current?.kind === "nas";
 
   const playlists = playlistStore.playlists;
   const activePlaylist = playlists.find((p) => p.id === activePlaylistId) ?? null;
@@ -1684,6 +1688,12 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
   /* ------------------------------ media wiring ----------------------------- */
 
+  const pauseMedia = useCallback(() => {
+    playIntentRef.current = false;
+    bufferRef.current?.abort();
+    audioRef.current?.pause();
+  }, []);
+
   // One persistent playsInline media element: switching 只听/视频 never reloads.
   useEffect(() => {
     const el = audioRef.current;
@@ -1711,15 +1721,35 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         el.currentTime = handoff.current.position;
         handoff.current = null;
       }
-      // Unified play intent: start as soon as metadata is available.
+      // Use the latest intent after a handoff or a change of playback target.
       if (playIntentRef.current) {
         playIntentRef.current = false;
-        void handlePlay();
+        void handlePlayRef.current();
       }
     };
+    // After a real underrun, collect a continuous buffer before resuming.
+    // Ignore initial loading, seeks and repeated waiting events for the same stall.
+    let started = false;
+    const onStarted = () => { started = true; };
+    const onPaused = () => { started = false; };
+    const onWaiting = () => {
+      if (!started || el.paused || el.seeking || el.readyState >= el.HAVE_FUTURE_DATA || !needsNasBuffer(el)) return;
+      started = false;
+      el.pause();
+      void handlePlayRef.current();
+    };
     el.addEventListener("loadedmetadata", onLoadedMetadata);
+    if (nasStream) {
+      el.addEventListener("playing", onStarted);
+      el.addEventListener("pause", onPaused);
+      el.addEventListener("waiting", onWaiting);
+    }
     return () => {
+      bufferRef.current?.abort();
       el.removeEventListener("loadedmetadata", onLoadedMetadata);
+      el.removeEventListener("playing", onStarted);
+      el.removeEventListener("pause", onPaused);
+      el.removeEventListener("waiting", onWaiting);
       el.removeAttribute("src");
       el.load();
     };
@@ -1755,6 +1785,21 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     const pendingAtStart = pendingPlayRef.current;
     const trackIdAtStart = currentIdRef.current;
     setLoadError(null);
+    if (nasStream && el.paused) {
+      playIntentRef.current = false;
+      bufferRef.current?.abort();
+      if (needsNasBuffer(el)) {
+        const controller = new AbortController();
+        bufferRef.current = controller;
+        setBuffering(true);
+        const ready = await waitForNasBuffer(el, controller.signal);
+        if (bufferRef.current === controller) {
+          bufferRef.current = null;
+          setBuffering(false);
+        }
+        if (!ready || controller.signal.aborted || currentIdRef.current !== trackIdAtStart) return false;
+      }
+    }
     try {
       await el.play();
       return true;
@@ -1767,6 +1812,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         return false;
       }
       const name = err instanceof DOMException ? err.name : "";
+      if (name === "AbortError" && el.paused) return false;
       const pending =
         pendingAtStart && pendingAtStart.trackId === currentIdRef.current
           ? pendingAtStart
@@ -1784,7 +1830,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       }
       return false;
     }
-  }, [current, showToast, background]);
+  }, [current, showToast, background, nasStream]);
   // Keep addTracks stable across track changes: handlePlay depends on the
   // current track, so callers hold the latest implementation through a ref.
   const handlePlayRef = useRef(handlePlay);
@@ -1793,7 +1839,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   const togglePlay = useCallback(() => {
     const el = audioRef.current;
     if (!el) return;
-    if (el.paused) {
+    if (el.paused && !bufferRef.current) {
       void handlePlay();
     } else {
       // A manual pause cancels the current run's limit and pending intent.
@@ -1802,10 +1848,9 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         showToast("已暂停，并取消本次播放限时");
       }
       pendingPlayRef.current = null;
-      playIntentRef.current = false;
-      el.pause();
+      pauseMedia();
     }
-  }, [handlePlay, setPlayLimit, showToast]);
+  }, [handlePlay, pauseMedia, setPlayLimit, showToast]);
 
   const seekTo = useCallback(
     (t: number) => {
@@ -2138,8 +2183,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
       if (action === "pause") {
         pendingPlayRef.current = null;
-        playIntentRef.current = false;
-        el?.pause();
+        pauseMedia();
         setPlayLimit(null);
         showToast("定时任务已执行", `已暂停播放${note ? ` · ${note}` : ""}`);
         return true;
@@ -2289,6 +2333,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       applyQueue,
       consumePendingPlay,
       handlePlay,
+      pauseMedia,
       resolvePlaylistItems,
       setPlayLimit,
       showToast,
@@ -2314,8 +2359,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       if (store.sleep && nowMs >= store.sleep.deadline) {
         closedNow = true;
         pendingPlayRef.current = null;
-        playIntentRef.current = false;
-        audioRef.current?.pause();
+        pauseMedia();
         setPlayLimit(null);
         commitScheduleStore((prev) => (prev.sleep ? { ...prev, sleep: null } : prev));
         showToast("定时关闭已到，已暂停播放");
@@ -2324,8 +2368,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       const limit = playLimitRef.current;
       if (limit && nowMs >= limit.deadline) {
         pendingPlayRef.current = null;
-        playIntentRef.current = false;
-        audioRef.current?.pause();
+        pauseMedia();
         setPlayLimit(null);
         if (!closedNow) showToast("本次播放限时已到，已暂停播放");
       }
@@ -2395,7 +2438,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", tick);
     };
-  }, [commitScheduleStore, setPlayLimit, showToast, background]);
+  }, [commitScheduleStore, setPlayLimit, showToast, background, pauseMedia]);
 
   /* ------------------------------ queue logic ------------------------------ */
 
@@ -3671,7 +3714,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
             setAudioOutputs(fresh);
             return;
           }
-          audioRef.current?.pause();
+          pauseMedia();
           setOutputLost(true);
           showToast("音频输出已断开", "已暂停播放，请手动选择输出设备。");
           setAudioOutputs(fresh);
@@ -3684,7 +3727,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       cancelled = true;
       window.clearTimeout(timer);
     };
-  }, [canRefreshOutputs, audioOutputs, outputId, outputLost, enumerateAudioOutputs, showToast]);
+  }, [canRefreshOutputs, audioOutputs, outputId, outputLost, enumerateAudioOutputs, showToast, pauseMedia]);
 
   useEffect(() => {
     if (!canRefreshOutputs) return;
@@ -4052,6 +4095,11 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     const el = audioRef.current;
     if (!el || !current) return;
     setLoadError(null);
+    if (nasStream) {
+      playIntentRef.current = true;
+      el.load();
+      return;
+    }
     el.src = current.src;
     el.load();
     void el.play().catch(() => setLoadError("仍无法播放，请更换来源或文件。"));
@@ -4239,13 +4287,12 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   return (
     <>
     {fnos?.render({
-      current, tracks, queue: queueTracks, playlists, playing, time, rate, playMode,
+      current, tracks, queue: queueTracks, playlists, playing: playing || buffering, time, rate, playMode,
       favorites, favorite: toggleFavorite,
       openLibrary: () => openSheet("library"), openPlaylists: openMyPlaylists, add: () => openSheet("add"),
       playInQueue: (id) => playTrack(id),
       pause: () => {
-        audioRef.current?.pause();
-        playIntentRef.current = false;
+        pauseMedia();
         pendingPlayRef.current = null;
         setPlayLimit(null);
         setSheet(null);
@@ -4275,7 +4322,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           ref={audioRef}
           className={`ty-shared-media${isVideoMode ? " is-video" : ""}`}
           playsInline
-          preload="metadata"
+          preload={nasStream ? "auto" : "metadata"}
           aria-hidden="true"
         />
 
@@ -4377,6 +4424,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         >
           {!current ? (
             <span>从媒体库添加音视频</span>
+          ) : buffering ? (
+            <span role="status">正在缓冲…</span>
           ) : current.kind === "local" || current.kind in shareLabels ? (
             <>
               <HardDrive size={19} weight="fill" className="ty-sub-cloud" />
@@ -4457,11 +4506,11 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           <button
             type="button"
             className="ty-play"
-            aria-label={!current ? "添加音视频" : playing ? "暂停" : "播放"}
+            aria-label={!current ? "添加音视频" : playing || buffering ? "暂停" : "播放"}
             onClick={current ? togglePlay : () => openSheet("add")}
             data-testid="play-toggle"
           >
-            {!current ? <Plus size={34} weight="bold" /> : playing ? <Pause size={34} weight="fill" /> : <Play size={33} weight="fill" className="ty-play-glyph" />}
+            {!current ? <Plus size={34} weight="bold" /> : playing || buffering ? <Pause size={34} weight="fill" /> : <Play size={33} weight="fill" className="ty-play-glyph" />}
           </button>
           <button type="button" className="ty-ctl ty-skip" disabled={!queueTracks.length} aria-label="下一首" onClick={() => goNext(false)}>
             <SkipForward size={31} weight="fill" />
