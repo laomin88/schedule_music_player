@@ -657,6 +657,7 @@ export default function Prototype() {
   }, []);
 
   const refreshBaiduStatus = useCallback(async (): Promise<BaiduStatus | null> => {
+    if (isNativeApp) return null;
     try {
       const status = await baiduRequest<BaiduStatus>("/status");
       applyBaiduStatus(status);
@@ -1234,7 +1235,7 @@ export default function Prototype() {
   const submitLink = () => {
     keyboard.hide();
     const url = validateHttpUrl(linkUrl);
-    if (isNativeApp && url?.startsWith("http:")) {
+    if (isNativeApp && (!url || !url.startsWith("https:"))) {
       setLinkError("手机应用仅支持 HTTPS 音视频直链，请使用 https:// 地址。");
       return;
     }
@@ -1255,8 +1256,8 @@ export default function Prototype() {
     const track: Track = {
       id: `http-${Date.now()}`,
       title,
-      artist: "HTTP 链接",
-      sourceLabel: "HTTP 直链",
+      artist: isNativeApp ? "HTTPS 链接" : "HTTP 链接",
+      sourceLabel: isNativeApp ? "HTTPS 直链" : "HTTP 直链",
       kind: "http",
       src: url,
       duration: 0,
@@ -1982,7 +1983,7 @@ export default function Prototype() {
       {/* ============================== Sheets ============================== */}
 
       {/* Library */}
-      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description="内置演示、本地文件、百度网盘与 HTTP 直链">
+      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description={isNativeApp ? "内置演示、本地文件与 HTTPS 直链" : "内置演示、本地文件、百度网盘与 HTTP 直链"}>
         <button type="button" className="sheet-close" aria-label="关闭媒体库" onClick={() => { keyboard.hide(); setSheet(null); }}><X size={18}/></button>
               <div className="ty-sheet-search">
           <MagnifyingGlass size={17} />
@@ -2015,12 +2016,12 @@ export default function Prototype() {
             <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
             <span className="ty-source-name">百度网盘</span>
             <span className="ty-source-desc">
-              {baiduStatus?.connected ? "已连接 · 浏览目录" : "连接网盘账号"}
+              {isNativeApp ? "仅网页版" : baiduStatus?.connected ? "已连接 · 浏览目录" : "连接网盘账号"}
             </span>
           </button>
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("link"); setSheet("add"); }}>
             <span className="ty-source-icon ty-source-http"><LinkSimple size={22} weight="bold" /></span>
-            <span className="ty-source-name">HTTP 链接</span>
+            <span className="ty-source-name">{isNativeApp ? "HTTPS 链接" : "HTTP 链接"}</span>
             <span className="ty-source-desc">音视频直链</span>
           </button>
         </div>
@@ -2084,7 +2085,7 @@ export default function Prototype() {
           {([
             ["local", "本地文件", UploadSimple],
             ["baidu", "百度网盘", Cloud],
-            ["link", "HTTP 链接", LinkSimple],
+            ["link", isNativeApp ? "HTTPS 链接" : "HTTP 链接", LinkSimple],
           ] as const).map(([key, label, Icon]) => (
             <button
               key={key}
@@ -2380,7 +2381,7 @@ export default function Prototype() {
         <div className="ty-action-list">
           <button type="button" className="ty-action-row" onClick={() => setSheet("add")}>
             <span className="ty-action-icon"><Plus size={20} weight="bold" /></span>
-            <span className="ty-action-text"><strong>添加资源</strong><small>{isNativeApp ? "仅支持 HTTPS 音视频直链，请使用 https:// 地址。" : "本地文件、百度网盘或 HTTP 直链"}</small></span>
+            <span className="ty-action-text"><strong>添加资源</strong><small>{isNativeApp ? "本地文件或 HTTPS 直链" : "本地文件、百度网盘或 HTTP 直链"}</small></span>
             <CaretRight size={17} />
           </button>
           <button type="button" className="ty-action-row" onClick={() => setSheet("details")}>

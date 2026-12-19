@@ -27,10 +27,7 @@ async function dragWaveform(page: Page, locator: Locator, dx: number) {
   const y = box.y + box.height / 2;
   await page.mouse.move(x, y);
   await page.mouse.down();
-  for (let i = 1; i <= 12; i += 1) {
-    await page.mouse.move(x + (dx * i) / 12, y);
-    await page.waitForTimeout(16);
-  }
+  await page.mouse.move(x + dx, y, { steps: 12 });
   await page.mouse.up();
 }
 
@@ -158,7 +155,8 @@ test.describe("Capacitor 原生移动入口", () => {
       .poll(
         () =>
           media.evaluate(
-            (v: HTMLVideoElement) => !v.paused && !v.ended && v.currentTime > startedAt + 0.5,
+            (v: HTMLVideoElement, baseline: number) => !v.paused && !v.ended && v.currentTime > baseline + 0.5,
+            startedAt
           ),
         { timeout: 20_000, message: "点击后真实媒体进度应从点击前位置继续前进" },
       )
@@ -227,4 +225,41 @@ test.describe("Capacitor 原生移动入口", () => {
       )
       .toBe(true);
   });
+});
+
+test("原生离线限制：网盘入口不触达本机服务，HTTP 直链强制 HTTPS，可切回本地文件", async ({ page }) => {
+  // 必须在 page.goto("/") 之前挂监听：原生入口挂载阶段就可能探测网盘状态。
+  const baiduRequests: string[] = [];
+  const plaintextRequests: string[] = [];
+  page.on("request", (request) => {
+    const url = request.url();
+    if (url.includes("127.0.0.1:8787") || url.includes("localhost:8787") || url.includes("/api/baidu/")) {
+      baiduRequests.push(url);
+    }
+    if (url.startsWith("http://example.com/")) {
+      plaintextRequests.push(url);
+    }
+  });
+
+  await page.goto("/");
+
+  await page.getByRole("button", { name: "打开媒体库" }).tap();
+  const library = page.getByRole("dialog", { name: "媒体库" });
+  await expect(library).toBeVisible();
+
+  await library.getByRole("button", { name: /百度网盘/ }).tap();
+  const addDialog = page.getByRole("dialog", { name: "添加音视频" });
+  await expect(addDialog).toBeVisible();
+  await expect(addDialog.getByText(/移动端暂不支持本机网盘服务/)).toBeVisible();
+
+  await addDialog.getByRole("button", { name: "HTTPS 链接" }).tap();
+  await addDialog.getByLabel("音视频直链").fill("http://example.com/test.mp3");
+  await addDialog.getByRole("button", { name: "添加并播放" }).tap();
+  await expect(addDialog.locator(".ty-field-error")).toContainText("HTTPS");
+  expect(plaintextRequests, "原生端拦截明文链接后不应发起对 example.com 的请求").toHaveLength(0);
+
+  await addDialog.getByRole("button", { name: "本地文件" }).tap();
+  await expect(addDialog.getByRole("button", { name: "选择本地音视频文件" })).toBeVisible();
+
+  expect(baiduRequests, "原生离线入口不应请求 8787 或 /api/baidu/ 网盘服务").toEqual([]);
 });

@@ -73,7 +73,7 @@ export function useMobileDevice() {
   return {
     device: {
       geometry: {
-        screen: { width, height },
+        screen: { width, height: Math.max(640, height) },
         safeArea: { bottom: 0 },
       },
       platform: Capacitor.getPlatform(),
@@ -194,7 +194,7 @@ export function BottomSheet({
             ) : null}
           </div>
           <div className="sheet-content">
-            <div className="ty-sheet-scroll">{children}</div>
+            {children}
           </div>
         </Dialog.Content>
       </Dialog.Portal>
