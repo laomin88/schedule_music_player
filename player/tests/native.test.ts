@@ -141,6 +141,34 @@ test.describe("Capacitor 原生移动入口", () => {
     await expect(page.getByRole("dialog", { name: "媒体库" })).toBeVisible();
   });
 
+  test("歌单原生入口：创建、空歌单禁用播放、从媒体库添加", async ({ page }) => {
+    await page.getByRole("button", { name: "打开媒体库" }).tap();
+    const library = page.getByRole("dialog", { name: "媒体库" });
+    await expect(library).toBeVisible();
+    await library.getByTestId("playlists-entry").tap();
+    const playlists = page.getByRole("dialog", { name: "我的歌单" });
+    await expect(playlists).toBeVisible();
+
+    await playlists.getByLabel("新歌单名称").tap();
+    await playlists.getByLabel("新歌单名称").fill("原生歌单");
+    await playlists.getByRole("button", { name: "新建歌单" }).tap();
+    await playlists.getByRole("button", { name: "打开歌单 原生歌单" }).tap();
+
+    const detail = page.getByRole("dialog", { name: "原生歌单" });
+    await expect(detail).toBeVisible();
+    await expect(page.getByTestId("playlist-play-all")).toBeDisabled();
+    await detail.getByRole("button", { name: "从媒体库添加" }).tap();
+
+    const picker = page.getByRole("dialog", { name: "添加到歌单" });
+    await expect(picker).toBeVisible();
+    await picker.getByRole("checkbox", { name: "选择 潮汐" }).tap();
+    await picker.getByTestId("playlist-add-confirm").tap();
+
+    await expect(detail).toBeVisible();
+    await expect(detail.locator(".ty-playlist-member")).toHaveCount(1);
+    await expect(detail.getByTestId("playlist-play-all")).toBeEnabled();
+  });
+
   test("真实媒体：进度推进/暂停冻结/波形拖动/倍速/视口切换保状态/切歌", async ({ page }) => {
     const media = await waitForMedia(page);
     const playButton = page.getByTestId("play-toggle");
