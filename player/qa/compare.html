@@ -1,0 +1,186 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>QA Compare</title>
+    <style>
+      * { box-sizing: border-box; }
+      html, body { margin: 0; padding: 0; background: #ffffff; }
+      body {
+        padding: 16px;
+        color: #2b2b33;
+        font: 12px/1.6 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+      }
+      .row { display: flex; align-items: flex-start; gap: 20px; }
+      .clip {
+        position: relative;
+        overflow: hidden;
+        flex: 0 0 auto;
+        background: #eef0f6;
+        outline: 1px solid rgba(20, 20, 40, 0.22);
+      }
+      /* 1:1 row: exactly the 393x852 phone screen */
+      #clip-full { width: 393px; height: 852px; }
+      /* 2x zoom row: 2 * 393 wide, 2 * (745-475)=540 high */
+      #clip-zoom, #clip-zoom-frame { width: 786px; height: 540px; }
+
+      .src-full { display: block; width: 393px; height: 852px; }
+      .src-zoom {
+        position: absolute;
+        left: 0;
+        top: -950px; /* -475 * 2 */
+        display: block;
+        width: 786px;  /* 393 * 2 */
+        height: 1704px; /* 852 * 2 */
+      }
+
+      iframe {
+        position: absolute;
+        left: 0;
+        top: 0;
+        display: block;
+        border: 0;
+        background: #ffffff;
+      }
+      #frame-full { width: 1025px; height: 1200px; }
+      #frame-zoom {
+        width: 1025px;
+        height: 1200px;
+        transform: scale(2);
+        transform-origin: 0 0;
+      }
+
+      #stats {
+        margin: 10px 0 22px;
+        white-space: pre-wrap;
+        word-break: break-word;
+      }
+    </style>
+  </head>
+  <body>
+    <!-- Row 1: source (852x1846 -> 393x852) vs live app, 1:1 -->
+    <div class="row">
+      <img class="src-full" src="./source.png" alt="source" />
+      <div class="clip" id="clip-full">
+        <iframe id="frame-full" src="/" width="1025" height="1200" title="actual 1x"></iframe>
+      </div>
+    </div>
+
+    <div id="stats">等待 iframe 加载并从其自身 window 查找 [data-phone-screen]…</div>
+
+    <!-- Row 2: 2x crop of y=475..745 (title + timeline + main controls) -->
+    <div class="row">
+      <div class="clip" id="clip-zoom">
+        <img class="src-zoom" src="./source.png" alt="source 2x y475-745" />
+      </div>
+      <div class="clip" id="clip-zoom-frame">
+        <iframe id="frame-zoom" src="/" width="1025" height="1200" title="actual 2x crop"></iframe>
+      </div>
+    </div>
+
+    <script>
+      (function () {
+        'use strict';
+
+        var ZOOM = 2;
+        var CROP_TOP = 475; // y in the 393x852 screen coordinate space
+
+        var frameFull = document.getElementById('frame-full');
+        var frameZoom = document.getElementById('frame-zoom');
+        var stats = document.getElementById('stats');
+
+        // Always locate the node via the iframe's own window/document.
+        function findScreen(frame) {
+          var win = frame.contentWindow;
+          if (!win || !win.document) return null;
+          return win.document.querySelector('[data-phone-screen]');
+        }
+
+        // 1:1 row: shift the iframe so the measured screen rect's top-left
+        // lands exactly on the clip's top-left. No scaling.
+        function applyFull() {
+          var el = findScreen(frameFull);
+          if (!el) return null;
+          var rect = el.getBoundingClientRect();
+          frameFull.style.left = (-rect.left) + 'px';
+          frameFull.style.top = (-rect.top) + 'px';
+          return rect;
+        }
+
+        // 2x row: scale the same 1025x1200 iframe by 2 around its origin,
+        // then offset so screen-space y=475 is at the clip's top edge.
+        function applyZoom() {
+          var el = findScreen(frameZoom);
+          if (!el) return null;
+          var rect = el.getBoundingClientRect();
+          frameZoom.style.transform = 'scale(' + ZOOM + ')';
+          frameZoom.style.transformOrigin = '0 0';
+          frameZoom.style.left = (-ZOOM * rect.left) + 'px';
+          frameZoom.style.top = (-ZOOM * (rect.top + CROP_TOP)) + 'px';
+          return rect;
+        }
+
+        function renderStats() {
+          var win = frameFull.contentWindow;
+          var el = findScreen(frameFull);
+          if (!win || !el) {
+            stats.textContent = '等待 iframe 内 [data-phone-screen]…';
+            return;
+          }
+          var rect = el.getBoundingClientRect();
+          stats.textContent =
+            'full iframe  innerWidth=' + win.innerWidth + ' innerHeight=' + win.innerHeight +
+            ' | outerWidth=' + win.outerWidth + ' outerHeight=' + win.outerHeight +
+            ' | DPR=' + win.devicePixelRatio +
+            '\n.device-screen 实测 ' + rect.width + ' x ' + rect.height +
+            ' CSS px @ rect(' + rect.left.toFixed(2) + ',' + rect.top.toFixed(2) + ')' +
+            ' -> iframe left/top = ' + (-rect.left).toFixed(2) + ' / ' + (-rect.top).toFixed(2) + ' px';
+        }
+
+        function relayout() {
+          applyFull();
+          applyZoom();
+          renderStats();
+        }
+
+        // Wait for load (and for React to render the screen node), then measure.
+        function watch(frame, onReady) {
+          var tries = 0;
+          function poll() {
+            var el = null;
+            try {
+              el = findScreen(frame);
+            } catch (err) {
+              el = null;
+            }
+            if (el) {
+              onReady();
+              return;
+            }
+            if (++tries <= 1200) {
+              window.requestAnimationFrame(poll);
+            }
+          }
+          frame.addEventListener('load', function () {
+            poll();
+            try {
+              frame.contentWindow.addEventListener('resize', relayout);
+            } catch (err) {
+              /* same-origin only */
+            }
+          });
+          // Covers the case where load already fired before this script ran.
+          poll();
+        }
+
+        watch(frameFull, relayout);
+        watch(frameZoom, applyZoom);
+
+        // Re-measure / re-align on every resize.
+        window.addEventListener('resize', relayout);
+        window.addEventListener('load', relayout);
+      })();
+    </script>
+  </body>
+</html>
