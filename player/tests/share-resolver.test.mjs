@@ -48,6 +48,25 @@ test('both mobile note layouts select the requested H.264 stream and preserve ba
   }
 });
 
+test('Douyin copy text with a numeric prefix, date and app code resolves the short link only', async () => {
+  const text = '8.71 复制打开抖音，看看【示例作者的作品】慢英语｜公园里的桥... https://v.douyin.com/Ab1Cd2Ef3Gh/ 09/16 :8pm x@y.zz anD:/';
+  const clip = 'https://v1.douyinvod.com/park.mp4';
+  const item = await resolveShare(text, async url => {
+    assert.equal(url, 'https://v.douyin.com/Ab1Cd2Ef3Gh/');
+    return {
+      url: 'https://www.iesdouyin.com/share/video/1234567890123456789/?region=CN',
+      html: 'window._ROUTER_DATA=' + JSON.stringify({ item_list: [{
+        aweme_id: '1234567890123456789', desc: '慢英语｜公园里的桥', author: { nickname: '示例作者' },
+        video: { play_addr: { url_list: [clip] } },
+      }] }),
+    };
+  });
+  assert.equal(item.key, 'douyin:1234567890123456789');
+  assert.equal(item.author, '示例作者');
+  assert.equal(item.title, '慢英语｜公园里的桥');
+  assert.equal(item.candidates[0].url, clip);
+});
+
 test('Douyin redirect gateway, fallback audio and artwork identity', async () => {
   const gateway = 'https://aweme.snssdk.com/aweme/v1/playwm/?v=123';
   const audio = 'https://music.douyinvod.com/song.mp3';
