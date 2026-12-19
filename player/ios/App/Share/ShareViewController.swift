@@ -61,7 +61,7 @@ final class ShareViewController: UIViewController {
             }
             return
         }
-        finish("请分享抖音、小红书链接或音视频文件。")
+        finish("请分享公开作品链接或音视频文件。")
     }
 
     private func finish(_ status: String) {

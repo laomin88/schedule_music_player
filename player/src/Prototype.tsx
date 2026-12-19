@@ -10,7 +10,7 @@ import {
 import { Capacitor, registerPlugin, type PluginListenerHandle } from "@capacitor/core";
 import { ackShare, importShare, listImports, removeImport, watchShares, type Item } from "./share/client";
 import { needsNasBuffer, waitForNasBuffer } from "./nasBuffer";
-import { extractShareUrl } from "./share/resolver";
+import { isShareCollection, recognizeShare, shareLabels, supportedPlatforms } from "./share/resolver";
 import type { Pending, Phase } from "./share/contracts";
 import WaveSurfer from "wavesurfer.js";
 import {
@@ -145,7 +145,9 @@ const isIOSApp = isNativeApp && Capacitor.getPlatform() === "ios";
 const isAndroidApp = isNativeApp && Capacitor.getPlatform() === "android";
 const usesSystemVolume = isIOSApp || isAndroidApp;
 
-const shareLabels = { douyin: "抖音", xiaohongshu: "小红书", file: "系统分享" };
+function isImport(kind: SourceKind): kind is Item["platform"] {
+  return kind in shareLabels;
+}
 const phaseLabels = { resolving: "正在解析作品…", downloading: "正在下载到本机…", saving: "正在保存…" };
 type ShareJob = Pending & { title?: string };
 type SourceKind = Item["platform"] | "local" | "baidu" | "http" | "nas";
@@ -648,7 +650,7 @@ function SourceBadge({ kind, label }: { kind: SourceKind; label?: string }) {
         <FolderOpen size={11} weight="fill" /> 同步文件夹
       </span>
     );
-  if (kind === "douyin" || kind === "xiaohongshu" || kind === "file")
+  if (isImport(kind))
     return <span className="ty-badge ty-badge-http"><HardDrive size={11} /> {shareLabels[kind]}</span>;
   if (kind === "local")
     return (
@@ -1036,6 +1038,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   const [retry, setRetry] = useState(0);
   const [restored, setRestored] = useState(false);
   const job = jobs[0];
+  const share = useMemo(() => recognizeShare(linkUrl), [linkUrl]);
   const [libraryQuery, setLibraryQuery] = useState("");
 
   // ---- Baidu netdisk connection & browser state ----
@@ -3069,6 +3072,19 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
   useEffect(() => {
     if (!job || !restored) return;
+    const complete = () => {
+      if (!job.id) { setLinkUrl(""); setLinkTitle(""); }
+      setSheet(current => current === "add" ? null : current);
+      finishJob(job);
+    };
+    // A canonical link can be checked against the restored library even when the source is offline.
+    const key = job.text && !job.fileId && !job.error && recognizeShare(job.text)?.key;
+    const saved = key && tracksRefForError.current.find(track => track.id === key);
+    if (saved) {
+      showToast("已在媒体库中", saved.title);
+      complete();
+      return;
+    }
     const task = new AbortController();
     const openImport = () => {
       keyboard.hide();
@@ -3092,9 +3108,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         addTracks([track], { dedupe: true });
         setLibraryQuery("");
       }
-      if (!job.id) { setLinkUrl(""); setLinkTitle(""); }
-      setSheet(current => current === "add" ? null : current);
-      finishJob(job);
+      complete();
     }).catch(error => {
       if (task.signal.aborted) return;
       setPhase(null);
@@ -3634,7 +3648,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       if (shareError) setRetry(n => n + 1);
       return;
     }
-    if (extractShareUrl(linkUrl)) {
+    if (share) {
       setJobs(prev => [...prev, { id: "", text: linkUrl, title: linkTitle }]);
       return;
     }
@@ -3644,7 +3658,11 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       return;
     }
     if (!url) {
-      setLinkError("请粘贴含抖音或小红书链接的分享文案，或音视频直链。");
+      setLinkError("请粘贴含作品链接的分享文案，或音视频直链。");
+      return;
+    }
+    if (isShareCollection(new URL(url))) {
+      setLinkError("请分享单个作品、单曲或播客单集，暂不支持导入主页或合集。");
       return;
     }
     // Extensionless addresses and an empty title are both allowed.
@@ -4191,7 +4209,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
   const removeTrack = async (id: string) => {
     const track = tracksRefForError.current.find((t) => t.id === id);
-    if (track && track.kind in shareLabels) {
+    if (track && isImport(track.kind)) {
       try { await removeImport(id); }
       catch { showToast("移除下载失败，请重试。"); return; }
     }
@@ -4510,7 +4528,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
             <span>从媒体库添加音视频</span>
           ) : buffering ? (
             <span role="status">正在缓冲…</span>
-          ) : current.kind === "local" || current.kind in shareLabels ? (
+          ) : current.kind === "local" || isImport(current.kind) ? (
             <>
               <HardDrive size={19} weight="fill" className="ty-sub-cloud" />
               <span>{current.sourceLabel}</span>
@@ -4756,7 +4774,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("link"); setSheet("add"); }}>
             <span className="ty-source-icon ty-source-http"><LinkSimple size={22} weight="bold" /></span>
             <span className="ty-source-name">分享与链接</span>
-            <span className="ty-source-desc">抖音 · 小红书 · 直链</span>
+            <span className="ty-source-desc">多平台下载 · 直链</span>
           </button>
         </div>
 
@@ -5353,7 +5371,17 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
                   setLinkUrl(e.target.value);
                   setLinkError("");
                 }}
-                placeholder="粘贴抖音、小红书分享文案或链接"
+                onPaste={(event) => {
+                  // A single-line input otherwise joins the last URL character to the next line.
+                  const text = event.clipboardData.getData("text/plain");
+                  if (!/[\r\n]/.test(text)) return;
+                  event.preventDefault();
+                  const input = event.currentTarget;
+                  input.setRangeText(text.replace(/[\r\n]+/g, " "), input.selectionStart ?? 0, input.selectionEnd ?? 0, "end");
+                  setLinkUrl(input.value);
+                  setLinkError("");
+                }}
+                placeholder="粘贴分享文案、作品链接或音视频直链"
                 inputMode="text"
                 autoCapitalize="off"
                 autoCorrect="off"
@@ -5374,14 +5402,16 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
               <p className="ty-field-error" role="alert"><WarningCircle size={14} /> {shareError || linkError}</p>
             ) : (
               <p className="ty-add-hint" role="status"><LinkSimple size={14} />
-                {phase ? phaseLabels[phase] : "抖音、小红书公开作品会下载到本机。音视频直链在线播放。"}
+                {phase ? phaseLabels[phase] : share
+                  ? `已识别${shareLabels[share.platform]}，公开作品将保存到本机，单个文件最多 200 MB。`
+                  : `支持下载${supportedPlatforms}的公开作品。音视频直链在线播放。`}
               </p>
             )}
             <div className="ty-import-actions">
               {job && <button type="button" className="ty-soft-block" disabled={phase === "saving"}
                 onClick={() => finishJob(job)}>{shareError ? "放弃" : "取消"}</button>}
               <button type="submit" className="ty-primary-block" disabled={!!job && !shareError}>
-                {shareError ? "重试" : job ? "导入中…" : extractShareUrl(linkUrl) ? "下载并播放" : "添加并播放"}
+                {shareError ? "重试" : job ? "导入中…" : share ? "下载并播放" : "添加并播放"}
               </button>
             </div>
           </form>
@@ -5446,7 +5476,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
           {current.sizeLabel && current.kind !== "baidu" ? (
             <p className="ty-sheet-note">
               文件大小：{current.sizeLabel}。
-              {current.kind in shareLabels
+              {isImport(current.kind)
                 ? "已保存到本机，移除曲目将同时删除下载。"
                 : current.syncPath
                   ? "同步文件夹的副本保存在本机浏览器存储中，移除曲目不会删除源文件。"

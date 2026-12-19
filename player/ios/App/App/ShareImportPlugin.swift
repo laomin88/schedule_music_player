@@ -30,6 +30,28 @@ private func save(_ source: URL, ext: String) throws -> JSObject {
     return ["file": name, "bytes": size]
 }
 
+// The bridge validates each request against the bundled allowlist independently of JS.
+private struct SharePlatform: Decodable {
+    let pages: [String]
+    let media: [String]
+    let gateway: String?
+    let referer: String
+
+    static let rules: [SharePlatform] = {
+        guard let url = Bundle.main.url(forResource: "share-platforms", withExtension: "json", subdirectory: "public"),
+              let data = try? Data(contentsOf: url),
+              let platforms = try? JSONDecoder().decode([String: SharePlatform].self, from: data)
+        else { return [] }
+        return Array(platforms.values)
+    }()
+
+    func allows(_ host: String, path: String, isMedia: Bool) -> Bool {
+        let domains = isMedia ? media : pages
+        if domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) { return true }
+        return isMedia && gateway == host + path
+    }
+}
+
 // No cookies, persistent HTTP cache or automatic redirects. JS checks each returned Location.
 private final class Transfer: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
     private let call: CAPPluginCall
@@ -43,12 +65,12 @@ private final class Transfer: NSObject, URLSessionDownloadDelegate, @unchecked S
         limit = media ? mediaLimit : 5 * 1024 * 1024
     }
 
-    func start(_ url: URL, xhs: Bool) -> URLSessionDownloadTask {
+    func start(_ url: URL, referer: String) -> URLSessionDownloadTask {
         var request = URLRequest(url: url)
         request.setValue("Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1", forHTTPHeaderField: "User-Agent")
         request.setValue("identity", forHTTPHeaderField: "Accept-Encoding")
         if media {
-            request.setValue(xhs ? "https://www.xiaohongshu.com/" : "https://www.douyin.com/", forHTTPHeaderField: "Referer")
+            request.setValue(referer, forHTTPHeaderField: "Referer")
         }
         let configuration = URLSessionConfiguration.ephemeral
         configuration.httpShouldSetCookies = false
@@ -122,15 +144,10 @@ public final class ShareImportPlugin: CAPPlugin, CAPBridgedPlugin {
             call.reject("链接无效"); return
         }
         let media = call.getBool("media") ?? false
-        let domains = media
-            ? ["douyinvod.com", "idouyinvod.com", "douyin.com", "iesdouyin.com", "douyinstatic.com",
-               "bytecdn.cn", "bytevcloud.com", "xhscdn.com", "xhscdn.net", "xiaohongshu.com"]
-            : ["douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com"]
-        let gateway = media && host == "aweme.snssdk.com" && ["/aweme/v1/playwm", "/aweme/v1/playwm/"].contains(url.path)
-        guard gateway || domains.contains(where: { host == $0 || host.hasSuffix("." + $0) }) else {
+        guard let platform = SharePlatform.rules.first(where: { $0.allows(host, path: url.path, isMedia: media) }) else {
             call.reject("不支持此分享地址"); return
         }
-        let task = Transfer(call, media: media).start(url, xhs: host.contains("xhs") || host.contains("xiaohongshu"))
+        let task = Transfer(call, media: media).start(url, referer: platform.referer)
         active = (call.getString("id") ?? "", task)
     }
 

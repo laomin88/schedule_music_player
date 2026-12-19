@@ -49,7 +49,10 @@ public class ShareImportPlugin extends Plugin {
             if (text == null) text = clip.getText();
             if (uri == null) uri = clip.getUri();
         }
-        if (text == null && uri != null && "https".equals(uri.getScheme())) text = uri.toString();
+        // Some apps put only a title in EXTRA_TEXT and the actual link in ClipData.
+        if (uri != null && ("https".equals(uri.getScheme()) || "http".equals(uri.getScheme()))) {
+            text = text == null ? uri.toString() : text + "\n" + uri;
+        }
         final String value = text == null ? "" : text.toString();
         final Uri stream = uri;
         final String type = intent.getType();
@@ -151,18 +154,29 @@ public class ShareImportPlugin extends Plugin {
         });
     }
 
-    private static boolean matches(String host, String... domains) {
-        for (String domain : domains) if (host.equals(domain) || host.endsWith("." + domain)) return true;
-        return false;
-    }
+    // Read only the allowlist packaged with the app. Never accept domains or headers from JS.
+    private JSONObject platforms;
 
-    private static boolean allowed(URL url, boolean media) {
+    private JSONObject platformFor(URL url, boolean media) throws Exception {
+        if (!url.getProtocol().equals("https") || url.getUserInfo() != null || url.getPort() != -1) throw new IOException();
+        if (platforms == null) {
+            try (InputStream in = getContext().getAssets().open("public/share-platforms.json");
+                 ByteArrayOutputStream data = new ByteArrayOutputStream()) {
+                copy(in, data, 65536);
+                platforms = new JSONObject(data.toString("UTF-8"));
+            }
+        }
         String host = url.getHost().toLowerCase(Locale.ROOT);
-        if (!url.getProtocol().equals("https") || url.getUserInfo() != null || url.getPort() != -1) return false;
-        if (!media) return matches(host, "douyin.com", "iesdouyin.com", "xiaohongshu.com", "xhslink.com");
-        return matches(host, "douyinvod.com", "idouyinvod.com", "douyin.com", "iesdouyin.com", "douyinstatic.com",
-                "bytecdn.cn", "bytevcloud.com", "xhscdn.com", "xhscdn.net", "xiaohongshu.com")
-                || (host.equals("aweme.snssdk.com") && url.getPath().matches("/aweme/v1/playwm/?"));
+        for (Iterator<String> it = platforms.keys(); it.hasNext();) {
+            JSONObject rule = platforms.getJSONObject(it.next());
+            JSONArray domains = rule.getJSONArray(media ? "media" : "pages");
+            for (int i = 0; i < domains.length(); i++) {
+                String domain = domains.getString(i);
+                if (host.equals(domain) || host.endsWith("." + domain)) return rule;
+            }
+            if (media && (host + url.getPath().replaceFirst("/$", "")).equals(rule.optString("gateway"))) return rule;
+        }
+        throw new IOException();
     }
 
     @PluginMethod public void cancel(PluginCall call) {
@@ -178,7 +192,7 @@ public class ShareImportPlugin extends Plugin {
             HttpsURLConnection connection = null;
             try {
                 URL url = new URI(call.getString("url", "")).toURL();
-                if (!allowed(url, media)) throw new IOException();
+                JSONObject rule = platformFor(url, media);
                 connection = (HttpsURLConnection) url.openConnection();
                 connection.setInstanceFollowRedirects(false);
                 connection.setConnectTimeout(12000);
@@ -186,9 +200,7 @@ public class ShareImportPlugin extends Plugin {
                 connection.setUseCaches(false);
                 connection.setRequestProperty("User-Agent", UA);
                 connection.setRequestProperty("Accept-Encoding", "identity");
-                if (media) connection.setRequestProperty("Referer",
-                    matches(url.getHost(), "xhscdn.com", "xhscdn.net", "xiaohongshu.com")
-                        ? "https://www.xiaohongshu.com/" : "https://www.douyin.com/");
+                if (media) connection.setRequestProperty("Referer", rule.getString("referer"));
                 activeId = call.getString("id");
                 active = connection;
                 if (cancelled.equals(activeId)) throw new IOException();

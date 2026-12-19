@@ -1,0 +1,46 @@
+{
+  "douyin": {
+    "label": "抖音",
+    "pages": ["douyin.com", "iesdouyin.com"],
+    "media": ["douyinvod.com", "idouyinvod.com", "douyin.com", "iesdouyin.com", "douyinstatic.com", "bytecdn.cn", "bytevcloud.com"],
+    "gateway": "aweme.snssdk.com/aweme/v1/playwm",
+    "referer": "https://www.douyin.com/"
+  },
+  "xiaohongshu": {
+    "label": "小红书",
+    "pages": ["xhslink.com", "xiaohongshu.com"],
+    "media": ["xhscdn.com", "xhscdn.net", "xiaohongshu.com"],
+    "referer": "https://www.xiaohongshu.com/"
+  },
+  "bilibili": {
+    "label": "B站",
+    "pages": ["bilibili.com", "b23.tv", "bili2233.cn"],
+    "media": ["bilivideo.com", "bilivideo.cn", "acgvideo.com"],
+    "referer": "https://www.bilibili.com/"
+  },
+  "kuaishou": {
+    "label": "快手",
+    "pages": ["kuaishou.com", "chenzhongtech.com", "gifshow.com"],
+    "media": ["kwaicdn.com", "gifshow.com", "kuaishou.com", "kwimgs.com", "yximgs.com"],
+    "referer": "https://www.kuaishou.com/"
+  },
+  "tiktok": {
+    "label": "TikTok",
+    "pages": ["tiktok.com", "tiktokv.com"],
+    "media": ["tiktokcdn.com", "tiktokcdn-us.com", "tiktokcdn-eu.com", "tiktokv.com", "tiktok.com", "muscdn.com", "byteoversea.com"],
+    "referer": "https://www.tiktok.com/"
+  },
+  "xiaoyuzhou": {
+    "label": "小宇宙",
+    "pages": ["xiaoyuzhoufm.com"],
+    "media": ["media.xyzcdn.net", "media.xiaoyuzhoufm.com"],
+    "referer": "https://www.xiaoyuzhoufm.com/"
+  },
+  "netease": {
+    "label": "网易云音乐",
+    "pages": ["music.163.com", "163cn.tv"],
+    "media": ["music.126.net"],
+    "gateway": "music.163.com/song/media/outer/url",
+    "referer": "https://music.163.com/"
+  }
+}

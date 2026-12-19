@@ -1,7 +1,7 @@
 import { Capacitor, registerPlugin, type PluginListenerHandle } from '@capacitor/core';
 import { App } from '@capacitor/app';
 import type { Meta, Pending, Phase } from './contracts';
-import { checkedUrl, resolveShare, ShareResolveError } from './resolver';
+import { checkedUrl, platformFor, resolveShare, ShareResolveError } from './resolver';
 
 type Download = { file: string; bytes: number; blob?: Blob };
 type Stored = Meta & Download & { duration: number; video: boolean };
@@ -112,12 +112,13 @@ async function nativeRequest(url: string, media: boolean, signal: AbortSignal) {
 
 async function download(raw: string, media: boolean, signal: AbortSignal) {
   let url = checkedUrl(raw, media);
+  const platform = platformFor(url, media);
   for (let i = 0; i <= 6; i++) {
     if (signal.aborted) throw new Error('已取消');
     const response = native ? await nativeRequest(url.href, media, signal)
       : await webRequest(url.href, media, signal);
     if (!('redirect' in response)) return { url: url.href, response };
-    url = checkedUrl(new URL(response.redirect, url).href, media);
+    url = checkedUrl(new URL(response.redirect, url).href, media, platform);
   }
   throw new Error('分享链接跳转过多，请重新复制链接。');
 }

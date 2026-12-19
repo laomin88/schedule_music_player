@@ -298,3 +298,55 @@ test("原生离线限制：网盘入口不触达本机服务，HTTP 直链强制
 
   expect(baiduRequests, "原生离线入口不应请求 8787 或 /api/baidu/ 网盘服务").toEqual([]);
 });
+
+test("模拟系统分享收件箱，自动导入网易云音乐单曲并确认接收", async ({ page }, testInfo) => {
+  // Run the real native JS bundle and playback path. Substitute only Capacitor's file/network bridge.
+  const config = await (await page.request.get("/share-platforms.json")).json();
+  expect(config.netease.media).toContain("music.126.net");
+  const file = mediaFile("shared.m4a");
+  await page.route("**/imports/shared.m4a", route => route.fulfill({ path: file, contentType: "audio/mp4" }));
+  const requests: string[] = [];
+  page.on("request", request => {
+    if (request.url().includes("/api/share")) requests.push(request.url());
+  });
+  await page.addInitScript(ios => {
+    const calls: string[] = [];
+    const methods = ["files", "pending", "request", "ack", "drop"].map(name => ({ name, rtype: "promise" }));
+    const listener = { name: "addListener", rtype: "callback" };
+    Object.assign(window, {
+      ...(ios ? { webkit: { messageHandlers: { bridge: {} } } } : { androidBridge: {} }),
+      shareCalls: calls,
+      Capacitor: {
+        PluginHeaders: [{ name: "ShareImport", methods: [...methods, listener] }, { name: "App", methods: [listener] }],
+        nativeCallback: () => "listener",
+        nativePromise: async (plugin: string, method: string, args: { url?: string; id?: string }) => {
+          if (plugin !== "ShareImport") return;
+          switch (method) {
+            case "files": return { root: "/imports/", names: [] };
+            case "pending": return { items: [{ id: "job", text: "网易云音乐分享 https://163cn.tv/test" }] };
+            case "request":
+              calls.push(args.url!);
+              if (args.url === "https://163cn.tv/test") return { redirect: "https://y.music.163.com/m/song?id=123" };
+              if (args.url === "https://y.music.163.com/m/song?id=123") {
+                return { html: 'window.REDUX_STATE={"Song":{"id":123,"name":"雨夜","ar":[{"name":"听屿"}]}};' };
+              }
+              if (args.url === "https://music.163.com/song/media/outer/url?id=123.mp3") {
+                return { redirect: "http://m1.music.126.net/song.mp3" };
+              }
+              if (args.url === "https://m1.music.126.net/song.mp3") return { file: "shared.m4a", bytes: 21112 };
+              throw new Error("Unexpected URL");
+            case "ack": calls.push("ack " + args.id);
+          }
+        },
+      },
+    });
+  }, testInfo.project.name === "iphone");
+  await page.goto("/");
+  await expect(page.getByTestId("track-title")).toHaveText("雨夜");
+  await expect(page.getByText("网易云音乐", { exact: true })).toBeVisible();
+  await expect.poll(() => page.evaluate(() => Reflect.get(window, "shareCalls"))).toEqual([
+    "https://163cn.tv/test", "https://y.music.163.com/m/song?id=123",
+    "https://music.163.com/song/media/outer/url?id=123.mp3", "https://m1.music.126.net/song.mp3", "ack job",
+  ]);
+  expect(requests).toEqual([]);
+});

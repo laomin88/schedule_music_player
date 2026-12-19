@@ -3,7 +3,7 @@ import { get } from 'node:https';
 import { BlockList } from 'node:net';
 import { Transform } from 'node:stream';
 import { pipeline } from 'node:stream/promises';
-import { checkedUrl } from '../src/share/resolver.ts';
+import { checkedUrl, mediaReferer, platformFor } from '../src/share/resolver.ts';
 
 const local = new BlockList();
 for (const cidr of ['0.0.0.0/8', '10.0.0.0/8', '100.64.0.0/10', '127.0.0.0/8',
@@ -51,15 +51,14 @@ export async function serveShare(req: import('node:http').IncomingMessage, res: 
         headers: {
           'User-Agent': 'Mozilla/5.0 (iPhone; CPU iPhone OS 17_0 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Mobile/15E148 Safari/604.1',
           'Accept-Encoding': 'identity',
-          ...(media && { Referer: url.hostname.includes('xhs') || url.hostname.includes('xiaohongshu')
-            ? 'https://www.xiaohongshu.com/' : 'https://www.douyin.com/' }),
+          ...(media && { Referer: mediaReferer(url) }),
         },
       }, resolve).on('error', reject);
     });
     const code = upstream.statusCode ?? 0;
     if (code >= 300 && code < 400 && upstream.headers.location) {
       upstream.destroy();
-      const next = checkedUrl(new URL(upstream.headers.location, url).href, media);
+      const next = checkedUrl(new URL(upstream.headers.location, url).href, media, platformFor(url, media));
       res.setHeader('Content-Type', 'application/json');
       return res.end(JSON.stringify({ redirect: next.href }));
     }
