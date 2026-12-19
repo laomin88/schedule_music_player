@@ -2028,3 +2028,245 @@ img {
 .device-screen .bottom-sheet .ty-sheet-scroll .mobile-scroll {bottom:0}
 .device-screen .sheet-header {padding:2px 20px 12px}
 .device-screen .ty-video-frame {background:transparent;box-shadow:none}
+
+
+/* ---------------- Bluetooth output & BLE panel ---------------- */
+
+.ty-secondary-bt-badge {
+  position: absolute;
+  right: calc(-13 * var(--u));
+  bottom: calc(-3 * var(--u));
+  width: calc(17 * var(--u));
+  height: calc(17 * var(--u));
+  display: grid;
+  place-items: center;
+  border-radius: 999px;
+  background: linear-gradient(150deg, #9b63f5, #7430d8);
+  color: #ffffff;
+  border: 1.5px solid #fdfbff;
+  box-shadow: 0 3px 8px -3px rgba(103, 44, 205, 0.65);
+}
+
+.ty-output-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin: 2px 0 10px;
+}
+
+.ty-output-pick {
+  height: 42px;
+  flex: 1 1 auto;
+}
+
+.ty-output-pick:disabled,
+.ty-soft-block:disabled,
+.ty-ble-retry:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.ty-icon-refresh {
+  flex: 0 0 auto;
+  width: 42px;
+  height: 42px;
+  display: grid;
+  place-items: center;
+  border-radius: 14px;
+  border: 1px solid #e0d2fa;
+  background: #ffffff;
+  color: #6d3bd1;
+  transition: transform 0.16s ease, background-color 0.18s ease;
+}
+
+.ty-icon-refresh:hover {
+  background: #f6efff;
+}
+
+.ty-icon-refresh:active {
+  transform: scale(0.92);
+}
+
+.ty-output-inline-hint {
+  margin: -3px 2px 10px;
+  font-size: 11px;
+  line-height: 1.55;
+  color: #9a8db5;
+}
+
+.ty-output-list-shell {
+  height: 188px;
+  border-radius: 18px;
+  background: rgba(255, 255, 255, 0.6);
+  border: 1px solid #efe7fd;
+}
+
+.ty-output-rows {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+  padding: 6px;
+}
+
+.ty-output-rows .ty-speed-row {
+  padding: 11px 12px;
+}
+
+.ty-output-empty {
+  margin: 8px 10px 12px;
+  font-size: 12px;
+  line-height: 1.6;
+  color: #9a8db5;
+}
+
+.ty-ble-card {
+  margin-top: 14px;
+  padding: 14px;
+  border-radius: 20px;
+  border: 1px solid #e7dcfb;
+  background: linear-gradient(180deg, #fbf8ff 0%, #f3ecff 100%);
+}
+
+.ty-ble-head {
+  display: flex;
+  align-items: flex-start;
+  gap: 11px;
+}
+
+.ty-ble-icon {
+  flex: 0 0 auto;
+  width: 38px;
+  height: 38px;
+  display: grid;
+  place-items: center;
+  border-radius: 13px;
+  background: #ece1ff;
+  color: #7a35e0;
+}
+
+.ty-ble-heading {
+  flex: 1 1 auto;
+  min-width: 0;
+}
+
+.ty-ble-heading h4 {
+  margin: 1px 0 3px;
+  font-size: 14px;
+  font-weight: 700;
+  line-height: 1.35;
+  color: #4c3575;
+}
+
+.ty-ble-heading p {
+  margin: 0;
+  font-size: 11.5px;
+  line-height: 1.5;
+  color: #8a7aa8;
+}
+
+.ty-ble-state {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 11px;
+  padding: 9px 11px;
+  border-radius: 13px;
+  border: 1px solid #eadffb;
+  background: #ffffff;
+  font-size: 12.5px;
+  color: #5b4a7c;
+}
+
+.ty-ble-state.is-connected {
+  border-color: #d9f0e2;
+}
+
+.ty-ble-state.is-disconnected {
+  color: #8a7aa8;
+}
+
+.ty-ble-dot {
+  flex: 0 0 auto;
+  width: 8px;
+  height: 8px;
+  border-radius: 999px;
+  background: #34c759;
+  box-shadow: 0 0 0 3px rgba(52, 199, 89, 0.18);
+}
+
+.ty-ble-name {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-weight: 600;
+}
+
+.ty-ble-tag {
+  flex: 0 0 auto;
+  padding: 2px 8px;
+  border-radius: 999px;
+  background: #f1e7ff;
+  color: #7a35e0;
+  font-size: 11px;
+  font-weight: 700;
+}
+
+.ty-ble-message {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  margin: 9px 2px 0;
+  font-size: 11.5px;
+  line-height: 1.55;
+  color: #b04a6e;
+}
+
+.ty-ble-message svg {
+  flex: 0 0 auto;
+  margin-top: 2px;
+}
+
+.ty-ble-actions {
+  display: flex;
+  align-items: center;
+  gap: 9px;
+  margin-top: 12px;
+}
+
+.ty-ble-connect {
+  flex: 1 1 auto;
+}
+
+.ty-ble-retry {
+  flex: 0 0 auto;
+  height: 44px;
+  padding: 0 14px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  border-radius: 14px;
+  border: 1px solid #e0d2fa;
+  background: #ffffff;
+  color: #6d3bd1;
+  font-size: 13px;
+  font-weight: 600;
+  transition: transform 0.16s ease, background-color 0.18s ease;
+}
+
+.ty-ble-retry:hover {
+  background: #f6efff;
+}
+
+.ty-ble-retry:active {
+  transform: scale(0.97);
+}
+
+.ty-ble-help {
+  margin: 10px 2px 0;
+  font-size: 11px;
+  line-height: 1.6;
+  color: #9a8db5;
+}

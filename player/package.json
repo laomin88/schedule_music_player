@@ -11,9 +11,18 @@
     "predev": "npm run check:runtime",
     "dev": "vite",
     "prebuild": "npm run check:runtime",
-    "build": "tsc && vite build && node scripts/prepare-sites-build.mjs"
+    "build": "tsc && vite build && node scripts/prepare-sites-build.mjs",
+    "build:native": "npm run check:runtime && tsc && vite build --config vite.native.config.ts",
+    "test:native": "npm run build:native && playwright test -c playwright.native.config.ts",
+    "sync:native": "npm run build:native && cap sync",
+    "open:android": "cap open android",
+    "open:ios": "cap open ios"
   },
   "dependencies": {
+    "@capacitor/android": "^8.7.1",
+    "@capacitor/app": "^8.1.2",
+    "@capacitor/core": "^8.7.1",
+    "@capacitor/ios": "^8.7.1",
     "@fontsource/roboto": "5.2.10",
     "@phosphor-icons/react": "^2.1.10",
     "@radix-ui/react-dialog": "1.1.19",
@@ -26,6 +35,7 @@
     "wavesurfer.js": "^8.1.2"
   },
   "devDependencies": {
+    "@capacitor/cli": "^8.7.1",
     "@playwright/test": "1.61.1",
     "@types/react": "19.2.17",
     "@types/react-dom": "19.2.3",

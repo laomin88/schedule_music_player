@@ -1,0 +1,91 @@
+:root {
+  --native-safe-top: var(--safe-area-inset-top, env(safe-area-inset-top, 0px));
+  --native-safe-right: var(
+    --safe-area-inset-right,
+    env(safe-area-inset-right, 0px)
+  );
+  --native-safe-bottom: var(
+    --safe-area-inset-bottom,
+    env(safe-area-inset-bottom, 0px)
+  );
+  --native-safe-left: var(
+    --safe-area-inset-left,
+    env(safe-area-inset-left, 0px)
+  );
+  --native-vv-height: 100vh;
+  --native-vv-offset-top: 0px;
+  --native-vv-bottom: 0px;
+  --native-keyboard-height: 0px;
+  color-scheme: light;
+}
+
+html,
+body {
+  width: 100%;
+  height: 100%;
+  margin: 0;
+  overflow: hidden;
+  background: #f3efff;
+  overscroll-behavior: none;
+  -webkit-text-size-adjust: 100%;
+}
+
+body {
+  position: fixed;
+  inset: 0;
+}
+
+#root {
+  box-sizing: border-box;
+  width: 100%;
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  background: #f3efff;
+  padding-top: var(--native-safe-top);
+  padding-right: var(--native-safe-right);
+  padding-bottom: var(--native-safe-bottom);
+  padding-left: var(--native-safe-left);
+}
+
+#root input,
+#root textarea,
+#root select,
+.bottom-sheet input,
+.bottom-sheet textarea,
+.bottom-sheet select,
+.native-keyboard-input {
+  font-size: 16px;
+}
+
+.bottom-sheet {
+  bottom: 0;
+  margin-bottom: var(--native-vv-bottom, 0px);
+  max-height: calc(var(--native-vv-height, 100dvh) - var(--native-safe-top));
+  max-width: calc(
+    100vw - var(--native-safe-left) - var(--native-safe-right)
+  );
+}
+
+.ty-sheet-scroll {
+  overscroll-behavior: contain;
+  -webkit-overflow-scrolling: touch;
+}
+
+.ty-sheet-scroll::after {
+  content: '';
+  display: block;
+  height: max(
+    0px,
+    calc(var(--native-safe-bottom) - var(--native-vv-bottom, 0px))
+  );
+}
+
+@media (orientation: landscape) {
+  .bottom-sheet {
+    max-height: calc(
+      var(--native-vv-height, 100dvh) - var(--native-safe-top) -
+        var(--native-safe-bottom)
+    );
+  }
+}

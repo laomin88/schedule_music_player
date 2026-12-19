@@ -1,0 +1,230 @@
+import { expect, test, type Locator, type Page } from "@playwright/test";
+
+// Capacitor 独立移动入口（dist-native）触屏回归；由 playwright.native.config.ts 单独匹配。
+const MEDIA = "video.ty-shared-media";
+const LOCAL_FILES = [
+  "public/assets/player/tide.m4a",
+  "public/assets/player/garden.m4a",
+  "public/assets/player/evening.mp4",
+];
+
+async function waitForMedia(page: Page): Promise<Locator> {
+  const el = page.locator(MEDIA).first();
+  await expect
+    .poll(() => el.evaluate((v: HTMLVideoElement) => v.readyState), {
+      timeout: 20_000,
+      message: "内置媒体元数据应加载（readyState >= 1）",
+    })
+    .toBeGreaterThanOrEqual(1);
+  return el;
+}
+
+/** 波形使用 Pointer Events + setPointerCapture：分步 mouse.move 模拟拖动。 */
+async function dragWaveform(page: Page, locator: Locator, dx: number) {
+  const box = await locator.boundingBox();
+  if (!box) throw new Error("波形没有布局框");
+  const x = box.x + box.width / 2;
+  const y = box.y + box.height / 2;
+  await page.mouse.move(x, y);
+  await page.mouse.down();
+  for (let i = 1; i <= 12; i += 1) {
+    await page.mouse.move(x + (dx * i) / 12, y);
+    await page.waitForTimeout(16);
+  }
+  await page.mouse.up();
+}
+
+/** 连续多次轮询 currentTime 均无推进，替代固定 sleep 验证暂停冻结。 */
+async function expectTimeFrozen(el: Locator) {
+  const at = await el.evaluate((v: HTMLVideoElement) => v.currentTime);
+  let stable = 0;
+  await expect
+    .poll(
+      async () => {
+        const t = await el.evaluate((v: HTMLVideoElement) => v.currentTime);
+        stable = Math.abs(t - at) < 0.25 ? stable + 1 : 0;
+        return stable;
+      },
+      { timeout: 3_000 },
+    )
+    .toBeGreaterThanOrEqual(3);
+}
+
+async function expectReachable(page: Page, locator: Locator) {
+  await expect(locator).toBeVisible();
+  const box = await locator.boundingBox();
+  if (!box) throw new Error("控件没有布局框");
+  const viewport = page.viewportSize();
+  if (!viewport) throw new Error("缺少视口尺寸");
+  expect(box.x).toBeGreaterThanOrEqual(-0.5);
+  expect(box.y).toBeGreaterThanOrEqual(-0.5);
+  expect(box.x + box.width).toBeLessThanOrEqual(viewport.width + 0.5);
+  expect(box.y + box.height).toBeLessThanOrEqual(viewport.height + 0.5);
+  expect(Math.min(box.width, box.height)).toBeGreaterThanOrEqual(32);
+  const hit = await locator.evaluate((el) => {
+    const rect = el.getBoundingClientRect();
+    const top = document.elementFromPoint(rect.left + rect.width / 2, rect.top + rect.height / 2);
+    return top !== null && (el === top || el.contains(top));
+  });
+  expect(hit, "控件中心不应被遮挡").toBe(true);
+}
+
+test.describe("Capacitor 原生移动入口", () => {
+  test.beforeEach(async ({ page }) => {
+    await page.goto("/");
+  });
+
+  test("无模拟外框/状态栏/设备选择器，核心控件可触达", async ({ page }) => {
+    await expect(page.locator(".ty-root")).toBeVisible();
+    await expect(page.getByTestId("track-title")).toHaveText("晚风现场");
+    for (const selector of [
+      ".phone-stage", ".phone-device", ".phone-bezel", ".device-picker-trigger",
+      ".device-picker-menu", ".status-bar", ".home-indicator", ".keyboard-dock",
+      ".android-navigation-bar",
+    ]) {
+      await expect(page.locator(selector), `${selector} 不应出现`).toHaveCount(0);
+    }
+    await expect(page.getByText("Pixel 10", { exact: true })).toHaveCount(0);
+    for (const target of [
+      page.getByTestId("play-toggle"),
+      page.getByRole("button", { name: "上一首" }),
+      page.getByRole("button", { name: "下一首" }),
+      page.getByRole("button", { name: "打开媒体库" }),
+      page.getByRole("tab", { name: "只听" }),
+      page.getByRole("tab", { name: "视频" }),
+      page.getByRole("button", { name: /倍速/ }),
+    ]) {
+      await expectReachable(page, target);
+    }
+  });
+
+  test("媒体库弹层：搜索过滤、filechooser 加文件、原生溢出可滚动", async ({ page }) => {
+    const libraryButton = page.getByRole("button", { name: "打开媒体库" });
+    await libraryButton.tap();
+    const library = page.getByRole("dialog", { name: "媒体库" });
+    await expect(library).toBeVisible();
+
+    const search = library.getByLabel("搜索媒体库");
+    await search.tap();
+    await search.fill("潮汐");
+    await expect(library.locator(".ty-track-title")).toHaveText("潮汐");
+    await search.fill("");
+    await expect(library.locator(".ty-track-title")).toHaveCount(3);
+
+    // 弹层内按钮触发隐藏 input：通过 filechooser 事件交付真实文件，不在弹层里找 input。
+    await library.getByRole("button", { name: /本地文件/ }).tap();
+    const addDialog = page.getByRole("dialog", { name: "添加音视频" });
+    await expect(addDialog).toBeVisible();
+    const chooserPromise = page.waitForEvent("filechooser");
+    await addDialog.getByRole("button", { name: /选择本地音视频文件/ }).tap();
+    const chooser = await chooserPromise;
+    await chooser.setFiles(LOCAL_FILES);
+
+    await expect(page.getByRole("dialog")).toHaveCount(0);
+    await libraryButton.tap();
+    const reopened = page.getByRole("dialog", { name: "媒体库" });
+    await expect(reopened).toBeVisible();
+    await expect(reopened.locator(".ty-track-row")).toHaveCount(6);
+
+    const scrollArea = reopened.locator(".ty-sheet-scroll");
+    await expect
+      .poll(() => scrollArea.evaluate((el) => el.scrollHeight - el.clientHeight), { timeout: 5_000 })
+      .toBeGreaterThan(60);
+
+    // 原生 overflow:auto 滚动：hover 后用滚轮，禁止用鼠标 drag 模拟滚动。
+    await scrollArea.hover();
+    await page.mouse.wheel(0, 130);
+    await expect
+      .poll(() => scrollArea.evaluate((el) => el.scrollTop), { timeout: 5_000 })
+      .toBeGreaterThan(40);
+
+    await reopened.getByRole("button", { name: "关闭媒体库" }).tap();
+    await expect(reopened).toBeHidden();
+    await libraryButton.tap();
+    await expect(page.getByRole("dialog", { name: "媒体库" })).toBeVisible();
+  });
+
+  test("真实媒体：进度推进/暂停冻结/波形拖动/倍速/视口切换保状态/切歌", async ({ page }) => {
+    const media = await waitForMedia(page);
+    const playButton = page.getByTestId("play-toggle");
+    const title = page.getByTestId("track-title");
+    await expect(title).toHaveText("晚风现场");
+
+    // 初始恢复位置可能是 92s：以点击前 currentTime 为基线探测真实推进。
+    const startedAt = await media.evaluate((v: HTMLVideoElement) => v.currentTime);
+    await playButton.tap();
+    await expect(playButton).toHaveAttribute("aria-label", "暂停");
+    await expect
+      .poll(
+        () =>
+          media.evaluate(
+            (v: HTMLVideoElement) => !v.paused && !v.ended && v.currentTime > startedAt + 0.5,
+          ),
+        { timeout: 20_000, message: "点击后真实媒体进度应从点击前位置继续前进" },
+      )
+      .toBe(true);
+
+    await playButton.tap();
+    await expect.poll(() => media.evaluate((v: HTMLVideoElement) => v.paused)).toBe(true);
+    await expect(playButton).toHaveAttribute("aria-label", "播放");
+    await expectTimeFrozen(media);
+
+    await playButton.tap();
+    await expect.poll(() => media.evaluate((v: HTMLVideoElement) => !v.paused)).toBe(true);
+
+    const waveform = page.getByRole("slider", { name: "播放进度" });
+    const duration = await media.evaluate((v: HTMLVideoElement) => v.duration);
+    expect(duration).toBeGreaterThan(50);
+    const waveBox = await waveform.boundingBox();
+    if (!waveBox) throw new Error("波形没有布局框");
+    await dragWaveform(page, waveform, waveBox.width * 0.22);
+
+    await expect
+      .poll(() => media.evaluate((v: HTMLVideoElement) => v.currentTime), { timeout: 8_000 })
+      .toBeGreaterThan(duration * 0.6);
+    const sliderNow = Number(await waveform.getAttribute("aria-valuenow"));
+    expect(Math.abs(sliderNow - 0.72 * duration)).toBeLessThan(duration * 0.12);
+
+    await page.getByRole("button", { name: /倍速/ }).tap();
+    const speedDialog = page.getByRole("dialog", { name: "播放倍速" });
+    await expect(speedDialog).toBeVisible();
+    await speedDialog.locator(".ty-speed-row").filter({ hasText: "1.50x" }).tap();
+    await expect.poll(() => media.evaluate((v: HTMLVideoElement) => v.playbackRate)).toBe(1.5);
+
+    const beforeVideo = await media.evaluate((v: HTMLVideoElement) => ({
+      currentTime: v.currentTime, rate: v.playbackRate, paused: v.paused,
+    }));
+    await page.getByRole("tab", { name: "视频" }).tap();
+    await expect(page.locator("video.ty-shared-media.is-video")).toHaveCount(1);
+    await expect(page.locator(".ty-video-frame")).toBeVisible();
+    await expect(page.locator("video.ty-shared-media.is-video")).toBeVisible();
+    const inVideo = await media.evaluate((v: HTMLVideoElement) => ({
+      currentTime: v.currentTime, rate: v.playbackRate, paused: v.paused,
+    }));
+    expect(inVideo.rate).toBe(1.5);
+    expect(inVideo.paused).toBe(beforeVideo.paused);
+    expect(inVideo.currentTime).toBeGreaterThanOrEqual(beforeVideo.currentTime - 1);
+    expect(inVideo.currentTime - beforeVideo.currentTime).toBeLessThan(6);
+
+    await page.getByRole("tab", { name: "只听" }).tap();
+    await expect(page.locator("video.ty-shared-media:not(.is-video)")).toHaveCount(1);
+    const backToListen = await media.evaluate((v: HTMLVideoElement) => ({
+      currentTime: v.currentTime, rate: v.playbackRate, paused: v.paused,
+    }));
+    expect(backToListen.rate).toBe(1.5);
+    expect(backToListen.paused).toBe(inVideo.paused);
+    expect(backToListen.currentTime).toBeGreaterThanOrEqual(inVideo.currentTime - 1);
+
+    await page.getByRole("button", { name: "下一首" }).tap();
+    await expect(title).toHaveText("潮汐");
+    await expect
+      .poll(
+        () =>
+          media.evaluate(
+            (v: HTMLVideoElement) => /tide\.m4a/.test(v.currentSrc) && !v.paused && v.currentTime > 0.2,
+          ),
+        { timeout: 20_000, message: "切歌后应加载并真实播放 tide.m4a" },
+      )
+      .toBe(true);
+  });
+});

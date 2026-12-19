@@ -18,6 +18,7 @@ import {
   Heart,
   Cloud,
   ListNumbers,
+  Repeat,
   RepeatOnce,
   Shuffle,
   SkipBack,
@@ -41,8 +42,13 @@ import {
   ArrowCounterClockwise,
   ListChecks,
   CaretRight,
+  CaretLeft,
   FolderSimple,
   MagnifyingGlass,
+  SpinnerGap,
+  SignOut,
+  CloudCheck,
+  Bluetooth,
 } from "@phosphor-icons/react";
 import {
   BottomSheet,
@@ -53,15 +59,17 @@ import {
 } from "./mobile";
 
 /* ---------------------------------- types --------------------------------- */
+const isNativeApp = document.documentElement.hasAttribute("data-native");
 
 type SourceKind = "demo" | "local" | "baidu" | "http";
 type Mode = "listen" | "video";
-type PlayMode = "normal" | "shuffle" | "repeat-one";
-const PLAY_MODE_ORDER: PlayMode[] = ["normal", "shuffle", "repeat-one"];
+type PlayMode = "normal" | "shuffle" | "repeat-one" | "repeat-all";
+const PLAY_MODE_ORDER: PlayMode[] = ["normal", "shuffle", "repeat-one", "repeat-all"];
 const PLAY_MODE_LABELS: Record<PlayMode, string> = {
   normal: "正常播放",
   shuffle: "随机播放",
   "repeat-one": "单曲循环",
+  "repeat-all": "列表循环",
 };
 type SheetName =
   | "library"
@@ -74,6 +82,16 @@ type SheetName =
   | "more"
   | null;
 
+type TimerAction = "play" | "pause";
+
+/** A single scheduled task: one action at one absolute deadline. */
+interface TimerTask {
+  id: number;
+  action: TimerAction;
+  deadline: number;
+  presetMinutes?: number;
+}
+
 interface Track {
   id: string;
   title: string;
@@ -85,9 +103,93 @@ interface Track {
   peaks: number[];
   cover?: string;
   video?: boolean;
+  /** 内置演示曲目（kind 为 "demo"），不代表真实网盘内容。 */
   demo?: boolean;
   blobUrl?: string;
   sizeLabel?: string;
+  /** 真实百度网盘曲目：fs_id（十进制字符串）与连接标识。 */
+  baiduFsId?: string;
+  baiduSessionId?: string;
+  baiduPath?: string;
+}
+
+/* ------------------------------ baidu API types ---------------------------- */
+
+const BAIDU_API_PREFIX = "/api/baidu";
+
+interface BaiduStatus {
+  configured: boolean;
+  connected: boolean;
+  roots: string[];
+  sessionId?: string;
+  error?: string;
+}
+
+interface BaiduEntry {
+  id: string;
+  name: string;
+  path: string;
+  isDir: boolean;
+  size: number;
+  video: boolean;
+}
+
+interface BaiduListResult {
+  items: BaiduEntry[];
+  nextStart: number | null;
+}
+
+interface BaiduNode {
+  path: string;
+  name: string;
+  entries: BaiduEntry[];
+  start: number;
+  nextStart: number | null;
+  loadingMore: boolean;
+  loaded: boolean;
+  error: string;
+}
+
+type BaiduLoadState = "idle" | "loading" | "ok" | "error";
+
+/**
+ * Same-origin only. The dev:baidu service serves both this page and /api/baidu
+ * on 127.0.0.1:8787; plain `npm run dev` / static hosting has no API, and the
+ * fetch fails or receives the SPA HTML fallback — both surface as unavailable.
+ */
+async function baiduRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(BAIDU_API_PREFIX + path, init);
+  if (res.status === 204) return undefined as T;
+  const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+  if (!res.ok) {
+    const err = new Error(data?.error || `请求失败（${res.status}）`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  if (!data || typeof data !== "object") {
+    const err = new Error("网盘服务不可用") as Error & { unavailable?: boolean };
+    err.unavailable = true;
+    throw err;
+  }
+  return data as T;
+}
+
+/** Media URL for a real baidu track; sessionId is a non-sensitive connection id. */
+function baiduMediaUrl(sessionId: string, fsId: string): string {
+  return `${BAIDU_API_PREFIX}/media/${encodeURIComponent(sessionId)}/${encodeURIComponent(fsId)}`;
+}
+
+/** Login is a same-origin navigation inside the dev:baidu service. */
+function baiduLoginUrl(): string {
+  return `${BAIDU_API_PREFIX}/login`;
+}
+
+/**
+ * Dedup key for baidu selection: session + fs_id. Demo/local/http ids live in
+ * their own namespaces and never collide.
+ */
+function baiduTrackKey(sessionId: string, fsId: string): string {
+  return `baidu:${sessionId}:${fsId}`;
 }
 
 interface ToastData {
@@ -111,6 +213,16 @@ function mulberry32(seed: number) {
     t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
     return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
   };
+}
+
+/** Stable numeric seed from a string id (fs_id is a decimal string). */
+function hashStringSeed(value: string): number {
+  let h = 2166136261;
+  for (let i = 0; i < value.length; i += 1) {
+    h ^= value.charCodeAt(i);
+    h = Math.imul(h, 16777619);
+  }
+  return h >>> 0;
 }
 
 /** 66 hand-shaped-looking static bars; purely decorative / illustrative. */
@@ -156,8 +268,8 @@ const DEMO_TRACKS: Track[] = [
     id: "demo-evening",
     title: "晚风现场",
     artist: "岛屿乐队",
-    sourceLabel: "百度网盘",
-    kind: "baidu",
+    sourceLabel: "内置演示",
+    kind: "demo",
     src: "/assets/player/evening.mp4",
     duration: 248,
     peaks: EVENING_PEAKS,
@@ -168,8 +280,8 @@ const DEMO_TRACKS: Track[] = [
     id: "demo-tide",
     title: "潮汐",
     artist: "林川",
-    sourceLabel: "百度网盘",
-    kind: "baidu",
+    sourceLabel: "内置演示",
+    kind: "demo",
     src: "/assets/player/tide.m4a",
     duration: 161,
     peaks: TIDE_PEAKS,
@@ -180,8 +292,8 @@ const DEMO_TRACKS: Track[] = [
     id: "demo-garden",
     title: "林间来信",
     artist: "小满",
-    sourceLabel: "百度网盘",
-    kind: "baidu",
+    sourceLabel: "内置演示",
+    kind: "demo",
     src: "/assets/player/garden.m4a",
     duration: 185,
     peaks: GARDEN_PEAKS,
@@ -323,9 +435,15 @@ function SourceBadge({ kind, demo }: { kind: SourceKind; demo?: boolean }) {
         <LinkSimple size={11} weight="bold" /> 链接
       </span>
     );
+  if (kind === "demo" || demo)
+    return (
+      <span className="ty-badge ty-badge-demo">
+        <Cloud size={11} weight="fill" /> 内置演示
+      </span>
+    );
   return (
-    <span className={`ty-badge ty-badge-baidu${demo ? " ty-badge-demo" : ""}`}>
-      <Cloud size={11} weight="fill" /> 百度网盘{demo ? " · 演示" : ""}
+    <span className="ty-badge ty-badge-baidu">
+      <Cloud size={11} weight="fill" /> 百度网盘
     </span>
   );
 }
@@ -421,16 +539,41 @@ export default function Prototype() {
   const [linkError, setLinkError] = useState("");
   const [libraryQuery, setLibraryQuery] = useState("");
   const [baiduFolderOpen, setBaiduFolderOpen] = useState(false);
+
+  // ---- Baidu netdisk connection & browser state ----
+  const [baiduStatus, setBaiduStatus] = useState<BaiduStatus | null>(null);
+  const [baiduStatusState, setBaiduStatusState] = useState<BaiduLoadState>("loading");
+  const [baiduStatusError, setBaiduStatusError] = useState("");
+  const [baiduAuthMessage, setBaiduAuthMessage] = useState("");
+  const [baiduConnecting, setBaiduConnecting] = useState(false);
+  const [baiduPathStack, setBaiduPathStack] = useState<string[]>([]);
+  const [baiduNodes, setBaiduNodes] = useState<Record<string, BaiduNode>>({});
+  const [baiduNotice, setBaiduNotice] = useState("");
+  const baiduReqSeqRef = useRef(0);
+  const baiduLoginWindowRef = useRef<Window | null>(null);
+  const baiduPollTimerRef = useRef<number | null>(null);
+
   const [timerMin, setTimerMin] = useState<number | null>(null);
   const [timerEndsAt, setTimerEndsAt] = useState<number | null>(null);
   const [timerRemain, setTimerRemain] = useState<number | null>(null);
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
-  const [outputId, setOutputId] = useState("default");
+  const [outputId, setOutputId] = useState<string>("");
   const [outputHint, setOutputHint] = useState("");
+  const [outputBusy, setOutputBusy] = useState(false);
+  const [outputPickerSupported, setOutputPickerSupported] = useState(false);
+  const [bleSupported, setBleSupported] = useState(false);
+  const [bleStatus, setBleStatus] = useState<"idle" | "connecting" | "connected" | "disconnected" | "error">("idle");
+  const [bleDeviceName, setBleDeviceName] = useState("");
+  const [bleMessage, setBleMessage] = useState("");
   const [loadError, setLoadError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastData | null>(null);
 
   const audioRef = useRef<HTMLVideoElement | null>(null);
+  const outputBusyRef = useRef(false);
+  const knownOutputIdsRef = useRef<Set<string> | null>(null);
+  const bleDeviceRef = useRef<BluetoothDeviceLike | null>(null);
+  const bleListenerRef = useRef<(() => void) | null>(null);
+  const bleConnectingRef = useRef(false);
   const fileInputRef = useRef<HTMLInputElement | null>(null);
   const objectUrlsRef = useRef<Set<string>>(new Set());
   const toastTimerRef = useRef<number | null>(null);
@@ -438,13 +581,29 @@ export default function Prototype() {
   const playIntentRef = useRef(false);
   const currentIdRef = useRef(currentId);
   currentIdRef.current = currentId;
+  const tracksRefForError = useRef<Track[]>(tracks);
+  tracksRefForError.current = tracks;
   const initialSeekPendingRef = useRef(true);
 
+  const EMPTY_TRACK: Track = useMemo(
+    () => ({
+      id: "__empty__",
+      title: "还没有曲目",
+      artist: "从媒体库添加音乐",
+      sourceLabel: "",
+      kind: "demo",
+      src: "",
+      duration: 0,
+      peaks: EVENING_PEAKS,
+    }),
+    [],
+  );
   const current = useMemo(
-    () => tracks.find((t) => t.id === currentId) ?? tracks[0],
-    [tracks, currentId],
+    () => tracks.find((t) => t.id === currentId) ?? tracks[0] ?? EMPTY_TRACK,
+    [tracks, currentId, EMPTY_TRACK],
   );
   const currentIndex = tracks.findIndex((t) => t.id === current?.id);
+  const hasCurrentTrack = current.id !== "__empty__";
 
   const showToast = useCallback(
     (title: string, description?: string, actions?: ToastData["actions"], modeHint = false) => {
@@ -454,6 +613,302 @@ export default function Prototype() {
     },
     [],
   );
+
+  /* --------------------------- baidu connection ---------------------------- */
+
+  const applyBaiduStatus = useCallback((status: BaiduStatus) => {
+    setBaiduStatus((prev) => {
+      // A fresh auth success rotates sessionId; old media URLs then 401, so
+      // drop the previous session's baidu tracks (other sources stay intact).
+      if (
+        status.connected &&
+        status.sessionId &&
+        prev?.connected &&
+        prev.sessionId &&
+        prev.sessionId !== status.sessionId
+      ) {
+        setTracks((trackList) => {
+          const staleIds = new Set(
+            trackList.filter((t) => t.kind === "baidu" && t.baiduSessionId !== status.sessionId).map((t) => t.id),
+          );
+          if (staleIds.size === 0) return trackList;
+          const next = trackList.filter((t) => !staleIds.has(t.id));
+          if (staleIds.has(currentIdRef.current)) {
+            const fallback = next[0];
+            if (fallback) {
+              playIntentRef.current = false;
+              setCurrentId(fallback.id);
+            } else {
+              setCurrentId("");
+            }
+          }
+          return next;
+        });
+      }
+      return status;
+    });
+    setBaiduStatusState("ok");
+    setBaiduStatusError("");
+    if (status.connected) {
+      setBaiduAuthMessage("");
+      setBaiduPathStack((prev) => (prev.length === 0 && status.roots.length === 1 ? [status.roots[0]] : prev));
+    }
+    return status;
+  }, []);
+
+  const refreshBaiduStatus = useCallback(async (): Promise<BaiduStatus | null> => {
+    try {
+      const status = await baiduFetchJson<BaiduStatus>("/api/baidu/status");
+      applyBaiduStatus(status);
+      return status;
+    } catch (err) {
+      const unavailable = err instanceof Error && (err as Error & { unavailable?: boolean }).unavailable;
+      setBaiduStatusState(unavailable ? "error" : "ok");
+      setBaiduStatusError(
+        unavailable
+          ? "本机网盘服务未运行。请在 player 目录运行 npm run dev:baidu 后重试。"
+          : err instanceof Error
+            ? err.message
+            : "无法获取网盘状态。",
+      );
+      return null;
+    }
+  }, [applyBaiduStatus]);
+
+  // Initial status probe: the plain static dev environment simply shows the
+  // "service not configured" guidance and keeps all local/demo features.
+  useEffect(() => {
+    void refreshBaiduStatus();
+  }, [refreshBaiduStatus]);
+
+  // Poll while the login popup is open, and re-check when the original window
+  // regains focus (user returns from the consent page).
+  useEffect(() => {
+    if (!baiduConnecting) return;
+    const tick = () => {
+      void refreshBaiduStatus().then((status) => {
+        if (status?.connected) setBaiduConnecting(false);
+      });
+    };
+    baiduPollTimerRef.current = window.setInterval(tick, 2000);
+    const onFocus = () => tick();
+    window.addEventListener("focus", onFocus);
+    document.addEventListener("visibilitychange", onFocus);
+    return () => {
+      if (baiduPollTimerRef.current) window.clearInterval(baiduPollTimerRef.current);
+      baiduPollTimerRef.current = null;
+      window.removeEventListener("focus", onFocus);
+      document.removeEventListener("visibilitychange", onFocus);
+    };
+  }, [baiduConnecting, refreshBaiduStatus]);
+
+  // Close/release the popup reference on unmount.
+  useEffect(() => {
+    return () => {
+      baiduLoginWindowRef.current?.close();
+    };
+  }, []);
+
+  const startBaiduLogin = useCallback(() => {
+    setBaiduAuthMessage("");
+    setBaiduNotice("");
+    // New tab with noopener; the callback page guides the user back here.
+    const win = window.open(baiduLoginUrl(), "_blank", "noopener");
+    baiduLoginWindowRef.current = win;
+    setBaiduConnecting(true);
+    showToast("已打开百度授权页", "请在新标签页完成授权，完成后会自动连接。");
+  }, [showToast]);
+
+  const cancelBaiduConnecting = useCallback(() => {
+    setBaiduConnecting(false);
+    try {
+      baiduLoginWindowRef.current?.close();
+    } catch {
+      /* popup may already be gone */
+    }
+    baiduLoginWindowRef.current = null;
+  }, []);
+
+  const disconnectBaidu = useCallback(async () => {
+    try {
+      await baiduFetchJson("/api/baidu/logout", { method: "POST" });
+    } catch {
+      // Even if the service is unreachable, clear local baidu state below.
+    }
+    setBaiduConnecting(false);
+    setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined, roots: [] } : prev));
+    setBaiduPathStack([]);
+    setBaiduNodes({});
+    setBaiduNotice("");
+    // Remove every real baidu track and stop it if currently playing; other
+    // sources (demo/local/http) are preserved.
+    setTracks((prev) => {
+      const baiduIds = new Set(prev.filter((t) => t.kind === "baidu").map((t) => t.id));
+      const next = prev.filter((t) => t.kind !== "baidu");
+      setFavorites((fav) => {
+        const n = new Set(fav);
+        baiduIds.forEach((id) => n.delete(id));
+        return n;
+      });
+      if (baiduIds.has(currentIdRef.current)) {
+        const fallback = next[0];
+        if (fallback) {
+          playIntentRef.current = false;
+          setCurrentId(fallback.id);
+        } else {
+          playIntentRef.current = false;
+          setCurrentId("");
+          setPlaying(false);
+          const el = audioRef.current;
+          if (el) {
+            el.pause();
+            el.removeAttribute("src");
+            el.load();
+          }
+        }
+      }
+      return next;
+    });
+    showToast("已断开百度网盘", "网盘中的曲目已从媒体库移除。");
+  }, [showToast]);
+
+  /* --------------------------- baidu folder browser ------------------------ */
+
+  const patchBaiduNode = useCallback((path: string, patch: Partial<BaiduNode>) => {
+    setBaiduNodes((prev) => {
+      const existing = prev[path];
+      if (!existing) return prev;
+      return { ...prev, [path]: { ...existing, ...patch } };
+    });
+  }, []);
+
+  const loadBaiduDir = useCallback(
+    async (dir: string, start = 0, append = false) => {
+      const seq = ++baiduReqSeqRef.current;
+      setBaiduNotice("");
+      setBaiduNodes((prev) => {
+        const existing = prev[dir];
+        return {
+          ...prev,
+          [dir]: existing
+            ? { ...existing, loadingMore: append, error: "" }
+            : { path: dir, name: dir.split("/").filter(Boolean).pop() ?? "网盘", entries: [], start, nextStart: null, loadingMore: false, loaded: false, error: "" },
+        };
+      });
+      try {
+        const result = await baiduFetchJson<BaiduListResult>(
+          `/api/baidu/list?dir=${encodeURIComponent(dir)}&start=${start}`,
+        );
+        if (seq !== baiduReqSeqRef.current) return; // stale response; newer navigation won
+        setBaiduNodes((prev) => {
+          const existing = prev[dir];
+          const entries = append && existing ? [...existing.entries, ...result.items] : result.items;
+          return {
+            ...prev,
+            [dir]: {
+              path: dir,
+              name: dir.split("/").filter(Boolean).pop() || "全部文件",
+              entries,
+              start,
+              nextStart: result.nextStart,
+              loadingMore: false,
+              loaded: true,
+              error: "",
+            },
+          };
+        });
+        if (result.items.length === 0 && !append) {
+          // empty handled by UI
+        }
+      } catch (err) {
+        if (seq !== baiduReqSeqRef.current) return;
+        const status = err instanceof Error ? (err as Error & { status?: number }).status : undefined;
+        const message =
+          status === 401
+            ? "网盘授权已过期，请重新连接。"
+            : err instanceof Error
+              ? err.message
+              : "读取目录失败，请重试。";
+        if (status === 401) {
+          setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
+          setBaiduAuthMessage(message);
+        }
+        setBaiduNodes((prev) => {
+          const existing = prev[dir];
+          return {
+            ...prev,
+            [dir]: {
+              path: dir,
+              name: existing?.name ?? dir.split("/").filter(Boolean).pop() ?? "网盘",
+              entries: existing?.entries ?? [],
+              start,
+              nextStart: existing?.nextStart ?? null,
+              loadingMore: false,
+              loaded: existing?.loaded ?? false,
+              error: message,
+            },
+          };
+        });
+      }
+    },
+    [],
+  );
+
+  const enterBaiduRoot = useCallback(
+    (root: string) => {
+      setBaiduPathStack([root]);
+      void loadBaiduDir(root, 0);
+    },
+    [loadBaiduDir],
+  );
+
+  const openBaiduDir = useCallback(
+    (path: string) => {
+      setBaiduPathStack((prev) => [...prev, path]);
+      if (!baiduNodes[path]?.loaded) void loadBaiduDir(path, 0);
+    },
+    [baiduNodes, loadBaiduDir],
+  );
+
+  const backBaiduDir = useCallback(() => {
+    setBaiduPathStack((prev) => {
+      if (prev.length <= 1) return prev;
+      const next = prev.slice(0, -1);
+      return next;
+    });
+  }, []);
+
+  const loadMoreBaidu = useCallback(() => {
+    const dir = baiduPathStack[baiduPathStack.length - 1];
+    const node = dir ? baiduNodes[dir] : undefined;
+    if (!dir || !node || node.loadingMore || node.nextStart === null) return;
+    void loadBaiduDir(dir, node.nextStart, true);
+  }, [baiduPathStack, baiduNodes, loadBaiduDir]);
+
+  // After a fresh connection: a single authorized root enters directly; with
+  // multiple roots the user picks one. Track the session so a re-auth (new id)
+  // re-runs this exactly once.
+  const autoEnteredSessionRef = useRef<string | null>(null);
+  useEffect(() => {
+    if (!baiduStatus?.connected || !baiduStatus.sessionId) return;
+    if (autoEnteredSessionRef.current === baiduStatus.sessionId) return;
+    autoEnteredSessionRef.current = baiduStatus.sessionId;
+    if (baiduStatus.roots.length === 1) {
+      setBaiduPathStack([baiduStatus.roots[0]]);
+      void loadBaiduDir(baiduStatus.roots[0], 0);
+    } else {
+      setBaiduPathStack([]);
+      setBaiduNodes({});
+    }
+  }, [baiduStatus, loadBaiduDir]);
+
+  const baiduCurrentPath = baiduPathStack[baiduPathStack.length - 1] ?? "";
+  const baiduCurrentNode = baiduCurrentPath ? baiduNodes[baiduCurrentPath] : undefined;
+  const baiduServiceUnavailable = baiduStatusState === "error";
+  const baiduChecking = baiduStatusState === "loading";
+  const baiduConfigured = baiduStatus?.configured ?? false;
+  const baiduRoots = baiduStatus?.roots ?? [];
+  const baiduConnected = Boolean(baiduStatus?.connected && baiduStatus.sessionId);
 
   /* ------------------------------ media wiring ----------------------------- */
 
@@ -465,6 +920,13 @@ export default function Prototype() {
     setPlaying(false);
     setTime(0);
     setDuration(current.duration || 0);
+    if (!current.src) {
+      // Empty queue placeholder: detach the media element without errors.
+      playIntentRef.current = false;
+      el.removeAttribute("src");
+      el.load();
+      return;
+    }
     el.src = current.src;
     el.defaultPlaybackRate = rate;
     el.playbackRate = rate;
@@ -614,6 +1076,11 @@ export default function Prototype() {
   const goNext = useCallback(
     (auto = false) => {
       if (tracks.length === 0) return;
+      if (auto && playMode === "normal" && currentIndex === tracks.length - 1) {
+        // Normal mode ends at the last track; the media has already ended.
+        setPlaying(false);
+        return;
+      }
       if (auto && (playMode === "repeat-one" || tracks.length === 1)) {
         // Natural end in repeat-one, or a single-item queue: restart in place.
         const el = audioRef.current;
@@ -658,26 +1125,65 @@ export default function Prototype() {
   /* ------------------------------ adding media ----------------------------- */
 
   const addTracks = useCallback(
-    (incoming: Track[], options?: { autoplayFirst?: boolean }) => {
+    (incoming: Track[], options?: { autoplayFirst?: boolean; dedupe?: boolean }) => {
       if (incoming.length === 0) return;
+      let addedCount = incoming.length;
       setTracks((prev) => {
-        const merged = [...prev, ...incoming];
-        return merged;
+        // Baidu selections dedupe by sessionId + fs_id inside the track id;
+        // other sources keep their existing append behaviour.
+        const existing = new Set(options?.dedupe ? prev.map((t) => t.id) : []);
+        const fresh = options?.dedupe ? incoming.filter((t) => !existing.has(t.id)) : incoming;
+        addedCount = fresh.length;
+        if (fresh.length === 0) return prev;
+        return [...prev, ...fresh];
       });
       setFilter("all");
       if (options?.autoplayFirst !== false) {
         // User-added files start immediately; imported video defaults to 只听.
         setMode("listen");
-        if (incoming[0].id === currentIdRef.current) {
+        const first = incoming[0];
+        if (first.id === currentIdRef.current) {
           void handlePlay();
         } else {
           playIntentRef.current = true;
-          setCurrentId(incoming[0].id);
+          setCurrentId(first.id);
         }
-        showToast(`已添加 ${incoming.length} 首`, incoming[0].title);
+        showToast(
+          addedCount > 0 ? `已添加 ${addedCount} 首` : "该曲目已在媒体库",
+          incoming[0].title,
+        );
       }
     },
     [showToast],
+  );
+
+  /** Select one real baidu entry: dedupe by session+fs_id and play via shared path. */
+  const selectBaiduEntry = useCallback(
+    (entry: BaiduEntry) => {
+      const sessionId = baiduStatus?.sessionId;
+      if (!sessionId) {
+        setBaiduAuthMessage("连接已失效，请重新连接百度网盘。");
+        return;
+      }
+      const id = baiduTrackKey(sessionId, entry.id);
+      const track: Track = {
+        id,
+        title: entry.name.replace(/\.[^.]+$/, "") || entry.name,
+        artist: "百度网盘",
+        sourceLabel: "百度网盘",
+        kind: "baidu",
+        src: baiduMediaUrl(sessionId, entry.id),
+        duration: 0,
+        peaks: makePeaks(hashStringSeed(entry.id)),
+        video: entry.video,
+        baiduFsId: entry.id,
+        baiduSessionId: sessionId,
+        baiduPath: entry.path,
+        sizeLabel: entry.size ? formatSize(entry.size) : undefined,
+      };
+      addTracks([track], { dedupe: true });
+    },
+    [baiduStatus?.sessionId, addTracks],
   );
 
   const handleLocalFiles = (files: FileList | null) => {
@@ -728,6 +1234,10 @@ export default function Prototype() {
   const submitLink = () => {
     keyboard.hide();
     const url = validateHttpUrl(linkUrl);
+    if (isNativeApp && url?.startsWith("http:")) {
+      setLinkError("手机应用仅支持 HTTPS 音视频直链，请使用 https:// 地址。");
+      return;
+    }
     if (!url) {
       setLinkError("请输入以 http:// 或 https:// 开头的音视频直链。");
       return;
@@ -773,44 +1283,280 @@ export default function Prototype() {
       playIntentRef.current = true;
       setCurrentId(sample.id);
     }
-    showToast("已加入演示样例", sample.title);
+    showToast("已加入内置演示", sample.title);
   };
 
   /* ------------------------------ output devices --------------------------- */
 
+  type OutputSinkElement = HTMLVideoElement & {
+    setSinkId?: (sinkId: string) => Promise<void>;
+  };
+  type SelectAudioOutputFn = () => Promise<MediaDeviceInfo>;
+  type BluetoothGattLike = {
+    connected: boolean;
+    connect: () => Promise<BluetoothGattLike>;
+    disconnect: () => void;
+  };
+  type BluetoothDeviceLike = {
+    id: string;
+    name?: string;
+    gatt?: BluetoothGattLike | null;
+    addEventListener?: (type: string, listener: () => void) => void;
+    removeEventListener?: (type: string, listener: () => void) => void;
+  };
+  type BluetoothApiLike = {
+    requestDevice: (options: { acceptAllDevices?: boolean }) => Promise<BluetoothDeviceLike>;
+  };
+  type BluetoothNavigatorLike = Navigator & {
+    bluetooth?: BluetoothApiLike;
+  };
+
+  const getBluetooth = useCallback((): BluetoothApiLike | null => {
+    const api = (navigator as BluetoothNavigatorLike).bluetooth;
+    return window.isSecureContext && api ? api : null;
+  }, []);
+
+  const getMediaDevices = useCallback(
+    (): (MediaDevices & { selectAudioOutput?: SelectAudioOutputFn }) | undefined =>
+      navigator.mediaDevices as MediaDevices & { selectAudioOutput?: SelectAudioOutputFn },
+    [],
+  );
+
+  // 打开面板、手动刷新、页面重新可见及 devicechange 时枚举 audiooutput
   const loadOutputs = useCallback(async () => {
-    if (!navigator.mediaDevices?.enumerateDevices) {
+    const mediaDevices = getMediaDevices();
+    if (!mediaDevices?.enumerateDevices) {
       setOutputHint("当前环境不支持枚举输出设备，可使用系统音频输出选择。");
       return;
     }
     try {
-      const devices = await navigator.mediaDevices.enumerateDevices();
-      const outs = devices.filter((d) => d.kind === "audiooutput");
-      setAudioOutputs(outs);
-      if (outs.length === 0) {
-        setOutputHint("未发现可切换的音频输出设备，将使用系统默认输出。");
-      } else {
-        setOutputHint("");
+      const devices = await mediaDevices.enumerateDevices();
+      const seen = new Set<string>();
+      const outs: MediaDeviceInfo[] = [];
+      for (const device of devices) {
+        if (device.kind !== "audiooutput" || !device.deviceId) continue;
+        // “系统默认输出”行已代表 default / communications，避免重复
+        if (device.deviceId === "default" || device.deviceId === "communications") continue;
+        if (seen.has(device.deviceId)) continue;
+        seen.add(device.deviceId);
+        outs.push(device);
       }
+      setAudioOutputs(outs);
+      setOutputHint("");
     } catch {
       setOutputHint("浏览器未授权设备信息，可在系统声音设置中切换输出。");
     }
+  }, [getMediaDevices]);
+
+  // 已选输出设备消失（如蓝牙耳机断电/离开）：暂停并回退系统默认，避免突然外放
+  useEffect(() => {
+    const ids = new Set(audioOutputs.map((d) => d.deviceId));
+    const known = knownOutputIdsRef.current;
+    const lostId = outputId;
+    if (lostId && !ids.has(lostId) && (!known || known.has(lostId))) {
+      const el = audioRef.current as OutputSinkElement | null;
+      el?.pause();
+      if (el?.setSinkId) {
+        el.setSinkId("").catch(() => undefined);
+      }
+      setOutputId("");
+      showToast("蓝牙输出已断开", "已暂停播放并切回系统默认输出，避免突然外放。");
+    }
+    knownOutputIdsRef.current = ids;
+  }, [audioOutputs, outputId, showToast]);
+
+  useEffect(() => {
+    setOutputPickerSupported(typeof getMediaDevices()?.selectAudioOutput === "function");
+    setBleSupported(Boolean(getBluetooth()));
+  }, [getBluetooth, getMediaDevices]);
+
+  useEffect(() => {
+    const handleDeviceChange = () => {
+      void loadOutputs();
+    };
+    const handleVisibility = () => {
+      if (document.visibilityState === "visible") void loadOutputs();
+    };
+    const mediaDevices = getMediaDevices();
+    mediaDevices?.addEventListener?.("devicechange", handleDeviceChange);
+    document.addEventListener("visibilitychange", handleVisibility);
+    window.addEventListener("focus", handleDeviceChange);
+    return () => {
+      mediaDevices?.removeEventListener?.("devicechange", handleDeviceChange);
+      document.removeEventListener("visibilitychange", handleVisibility);
+      window.removeEventListener("focus", handleDeviceChange);
+    };
+  }, [getMediaDevices, loadOutputs]);
+
+  const applyOutputSink = useCallback(async (id: string) => {
+    const el = audioRef.current as OutputSinkElement | null;
+    if (!el || typeof el.setSinkId !== "function") {
+      setOutputHint("此浏览器不支持网页内切换输出设备，请使用系统声音设置。");
+      return false;
+    }
+    await el.setSinkId(id);
+    // 仅在切换成功后更新勾选
+    setOutputId(id);
+    return true;
   }, []);
 
-  const chooseOutput = async (id: string) => {
-    setOutputId(id);
-    const el = audioRef.current as (HTMLVideoElement & { setSinkId?: (id: string) => Promise<void> }) | null;
-    if (el?.setSinkId) {
+  const chooseOutput = useCallback(
+    async (id: string) => {
+      if (outputBusyRef.current) return;
+      outputBusyRef.current = true;
+      setOutputBusy(true);
       try {
-        await el.setSinkId(id);
-        showToast(id === "default" ? "已使用系统默认输出" : "已切换音频输出");
+        const ok = await applyOutputSink(id);
+        if (ok) showToast(id === "" ? "已使用系统默认输出" : "已切换音频输出");
       } catch {
-        setOutputHint("该浏览器或设备不支持指定输出，已保持系统默认。");
+        setOutputHint("切换失败，设备可能已断开，请重新选择输出。");
+        showToast("无法切换输出设备", "请确认设备仍在连接，或使用系统声音设置。");
+      } finally {
+        outputBusyRef.current = false;
+        setOutputBusy(false);
       }
-    } else {
-      setOutputHint("此浏览器不支持网页内切换输出设备，请使用系统声音设置。");
+    },
+    [applyOutputSink, showToast],
+  );
+
+  // 支持时在用户点击中直接调用 selectAudioOutput()
+  const pickOutputDevice = useCallback(async () => {
+    if (outputBusyRef.current) return;
+    const mediaDevices = getMediaDevices();
+    if (typeof mediaDevices?.selectAudioOutput !== "function") {
+      setOutputHint("当前浏览器不支持设备选择器，可在下方列表选择，或使用系统声音设置。");
+      return;
     }
-  };
+    outputBusyRef.current = true;
+    setOutputBusy(true);
+    try {
+      const device = await mediaDevices.selectAudioOutput();
+      if (!device?.deviceId) throw new Error("empty-output-device");
+      const pickedId = device.deviceId === "default" || device.deviceId === "communications" ? "" : device.deviceId;
+      const ok = await applyOutputSink(pickedId);
+      if (ok) {
+        showToast("已切换音频输出", device.label ? device.label.slice(0, 40) : undefined);
+        void loadOutputs();
+      }
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : "";
+      if (name === "AbortError") {
+        setOutputHint("");
+      } else if (name === "NotAllowedError") {
+        setOutputHint("未授权选择输出设备，可改用下方列表或系统声音设置。");
+      } else {
+        setOutputHint("选择输出设备失败，请确认设备已配对并连接后重试。");
+      }
+    } finally {
+      outputBusyRef.current = false;
+      setOutputBusy(false);
+    }
+  }, [applyOutputSink, getMediaDevices, loadOutputs, showToast]);
+
+  /* --------------------------- nearby BLE devices -------------------------- */
+
+  const clearBleListener = useCallback(() => {
+    const device = bleDeviceRef.current;
+    const handler = bleListenerRef.current;
+    if (device && handler) {
+      try {
+        device.removeEventListener?.("gattserverdisconnected", handler);
+      } catch {
+        /* 监听清理失败可忽略 */
+      }
+    }
+    bleListenerRef.current = null;
+  }, []);
+
+  const connectBleDevice = useCallback(async () => {
+    const bluetooth = getBluetooth();
+    if (!bluetooth) {
+      setBleStatus("error");
+      setBleMessage("当前环境不支持 Web Bluetooth。请使用 Chrome/Edge，并通过 HTTPS 或 localhost 打开。");
+      return;
+    }
+    if (bleConnectingRef.current) return;
+    bleConnectingRef.current = true;
+    setBleStatus("connecting");
+    setBleMessage("");
+    try {
+      // 点击手势内直接发起设备选择；acceptAllDevices 仅用于发现，不猜测设备类型
+      const device = await bluetooth.requestDevice({ acceptAllDevices: true });
+      clearBleListener();
+      bleDeviceRef.current = device;
+      setBleDeviceName(device.name?.trim() || "未命名蓝牙设备");
+      const handleDisconnect = () => setBleStatus("disconnected");
+      bleListenerRef.current = handleDisconnect;
+      device.addEventListener?.("gattserverdisconnected", handleDisconnect);
+      const server = await device.gatt?.connect();
+      if (!server) throw new Error("gatt-unavailable");
+      setBleStatus("connected");
+    } catch (err) {
+      const name = err instanceof DOMException ? err.name : "";
+      const previous = bleDeviceRef.current;
+      if (name === "NotFoundError") {
+        setBleStatus(previous?.gatt?.connected ? "connected" : previous ? "disconnected" : "idle");
+        setBleMessage("已取消选择附近设备。");
+      } else if (name === "SecurityError") {
+        setBleStatus("error");
+        setBleMessage("蓝牙需要安全上下文（HTTPS 或 localhost）。");
+      } else {
+        setBleStatus("error");
+        setBleMessage("连接失败，请确认设备已开机、在附近且可连接，然后重试。");
+      }
+    } finally {
+      bleConnectingRef.current = false;
+    }
+  }, [clearBleListener, getBluetooth]);
+
+  const retryBleConnection = useCallback(async () => {
+    const device = bleDeviceRef.current;
+    if (!device?.gatt) {
+      await connectBleDevice();
+      return;
+    }
+    if (bleConnectingRef.current) return;
+    bleConnectingRef.current = true;
+    setBleStatus("connecting");
+    setBleMessage("");
+    try {
+      await device.gatt.connect();
+      setBleStatus("connected");
+    } catch {
+      setBleStatus("error");
+      setBleMessage("重连失败，请靠近设备后再试。");
+    } finally {
+      bleConnectingRef.current = false;
+    }
+  }, [connectBleDevice]);
+
+  const disconnectBleDevice = useCallback(() => {
+    try {
+      bleDeviceRef.current?.gatt?.disconnect();
+    } catch {
+      /* 断开失败时以状态提示为准 */
+    }
+    setBleStatus("disconnected");
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      const device = bleDeviceRef.current;
+      const handler = bleListenerRef.current;
+      if (device && handler) {
+        try {
+          device.removeEventListener?.("gattserverdisconnected", handler);
+        } catch {
+          /* noop */
+        }
+      }
+      try {
+        device?.gatt?.disconnect();
+      } catch {
+        /* noop */
+      }
+    };
+  }, []);
 
   /* ------------------------------ media events ----------------------------- */
 
@@ -854,6 +1600,24 @@ export default function Prototype() {
     const onError = () => {
       if (!el.getAttribute("src")) return;
       setPlaying(false);
+      const failedId = currentIdRef.current;
+      const failedTrack = tracksRefForError.current.find((t) => t.id === failedId);
+      if (failedTrack?.kind === "baidu" && failedTrack.baiduSessionId) {
+        // Probe the media URL to distinguish an expired session (401) from a
+        // plain unsupported format. The media element itself hides status codes.
+        fetch(failedTrack.src, { method: "HEAD" })
+          .then((res) => {
+            if (res.status === 401 || res.status === 403) {
+              setLoadError("百度网盘授权已过期，请重新连接后再播放。");
+              setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
+              setBaiduAuthMessage("授权已过期，请重新连接百度网盘。");
+            } else {
+              setLoadError("网盘媒体暂时无法播放，可重试或重新连接。");
+            }
+          })
+          .catch(() => setLoadError("网盘媒体加载失败：服务不可用或网络异常。"));
+        return;
+      }
       setLoadError("媒体加载失败：格式可能不受支持，或来源无法访问。");
     };
     el.addEventListener("timeupdate", onTime);
@@ -899,8 +1663,27 @@ export default function Prototype() {
         URL.revokeObjectURL(removed.blobUrl);
         objectUrlsRef.current.delete(removed.blobUrl);
       }
-      if (id === currentId && next.length > 0) {
-        setCurrentId(next[Math.min(idx, next.length - 1)].id);
+      setFavorites((fav) => {
+        if (!fav.has(id)) return fav;
+        const n = new Set(fav);
+        n.delete(id);
+        return n;
+      });
+      if (id === currentId) {
+        if (next.length > 0) {
+          setCurrentId(next[Math.min(idx, next.length - 1)].id);
+        } else {
+          // Queue emptied: stop the shared element and clear stale state.
+          playIntentRef.current = false;
+          setCurrentId("");
+          setPlaying(false);
+          const el = audioRef.current;
+          if (el) {
+            el.pause();
+            el.removeAttribute("src");
+            el.load();
+          }
+        }
       }
       return next;
     });
@@ -1028,44 +1811,36 @@ export default function Prototype() {
           className="ty-subtitle"
           role="button"
           tabIndex={0}
-          aria-label={current.kind === "local" || current.kind === "http" ? "查看曲目详情" : "查看演示目录"}
+          aria-label={hasCurrentTrack ? "查看曲目详情" : "打开媒体库"}
           style={{ cursor: "pointer" }}
           onClick={() => {
-            if (current.kind === "local" || current.kind === "http") {
-              setSheet("details");
-            } else {
-              setAddTab("baidu");
-              setBaiduFolderOpen(true);
-              setSheet("add");
-            }
+            keyboard.hide();
+            setSheet(hasCurrentTrack ? "details" : "library");
           }}
           onKeyDown={(e) => {
             if (e.key === "Enter" || e.key === " ") {
               e.preventDefault();
-              if (current.kind === "local" || current.kind === "http") setSheet("details");
-              else {
-                setAddTab("baidu");
-                setBaiduFolderOpen(true);
-                setSheet("add");
-              }
+              keyboard.hide();
+              setSheet(hasCurrentTrack ? "details" : "library");
             }
           }}
         >
-          {current.kind === "local" || current.kind === "http" ? (
+          {current.kind === "local" ? (
             <>
-              {current.kind === "local" ? (
-                <HardDrive size={19} weight="fill" className="ty-sub-cloud" />
-              ) : (
-                <LinkSimple size={19} weight="bold" className="ty-sub-cloud" />
-              )}
+              <HardDrive size={19} weight="fill" className="ty-sub-cloud" />
+              <span>{current.sourceLabel}</span>
+            </>
+          ) : current.kind === "http" ? (
+            <>
+              <LinkSimple size={19} weight="bold" className="ty-sub-cloud" />
               <span>{current.sourceLabel}</span>
             </>
           ) : (
             <>
               <span>{current.artist}</span>
               <span className="ty-dot">·</span>
-              <Cloud size={19} weight="regular" className="ty-sub-cloud" />
-              <span>{current.sourceLabel}</span>
+              <Cloud size={19} weight={current.kind === "demo" ? "regular" : "fill"} className="ty-sub-cloud" />
+              <span>{current.kind === "demo" ? "内置演示" : current.sourceLabel}</span>
             </>
           )}
         </p>
@@ -1113,8 +1888,10 @@ export default function Prototype() {
               <ListNumbers size={27} weight="regular" />
             ) : playMode === "shuffle" ? (
               <Shuffle size={27} weight="regular" />
-            ) : (
+            ) : playMode === "repeat-one" ? (
               <RepeatOnce size={27} weight="regular" />
+            ) : (
+              <Repeat size={27} weight="regular" />
             )}
             {playMode !== "normal" ? <span className="ty-dot-mark" /> : null}
           </button>
@@ -1151,11 +1928,19 @@ export default function Prototype() {
             <span className="ty-secondary-value">{Number.isInteger(rate) ? rate.toFixed(1) : rate}x</span>
             <span className="ty-secondary-label">倍速</span>
           </button>
-          <button type="button" className="ty-secondary-btn" onClick={() => openSheet("output")}>
+          <button
+            type="button"
+            className="ty-secondary-btn"
+            onClick={() => openSheet("output")}
+            aria-label="音频输出与蓝牙设备"
+          >
             <span className="ty-secondary-icon">
               <SpeakerHigh size={27} weight="regular" />
+              <span className="ty-secondary-bt-badge" aria-hidden="true">
+                <Bluetooth size={10} weight="bold" />
+              </span>
             </span>
-            <span className="ty-secondary-label">音频输出</span>
+            <span className="ty-secondary-label">输出/蓝牙</span>
           </button>
         </div>
 
@@ -1197,7 +1982,7 @@ export default function Prototype() {
       {/* ============================== Sheets ============================== */}
 
       {/* Library */}
-      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description="本地文件、百度网盘演示目录与 HTTP 直链">
+      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description="内置演示、本地文件、百度网盘与 HTTP 直链">
         <button type="button" className="sheet-close" aria-label="关闭媒体库" onClick={() => { keyboard.hide(); setSheet(null); }}><X size={18}/></button>
               <div className="ty-sheet-search">
           <MagnifyingGlass size={17} />
@@ -1229,7 +2014,9 @@ export default function Prototype() {
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("baidu"); setSheet("add"); }}>
             <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
             <span className="ty-source-name">百度网盘</span>
-            <span className="ty-source-desc">示例目录 · 演示</span>
+            <span className="ty-source-desc">
+              {baiduStatus?.connected ? "已连接 · 浏览目录" : "连接网盘账号"}
+            </span>
           </button>
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("link"); setSheet("add"); }}>
             <span className="ty-source-icon ty-source-http"><LinkSimple size={22} weight="bold" /></span>
@@ -1268,7 +2055,7 @@ export default function Prototype() {
                       >
                         <Heart size={18} weight={favorites.has(t.id) ? "fill" : "regular"} />
                       </button>
-                      {t.kind === "local" ? (
+                      {t.kind !== "demo" ? (
                         <button type="button" className="ty-row-del" aria-label={`移除 ${t.title}`} onClick={() => removeTrack(t.id)}>
                           <Trash size={17} />
                         </button>
@@ -1287,7 +2074,7 @@ export default function Prototype() {
           </MobileScroll>
         </div>
         <p className="ty-sheet-note">
-          <Info size={13} /> 内置三首为演示音视频与示意波形。文件只在本机播放，刷新后需重新选择。
+          <Info size={13} /> 三首内置演示为本地样例与示意波形；本机文件只在当前页面播放，刷新后需重新选择。
         </p>
       </BottomSheet>
 
@@ -1327,36 +2114,220 @@ export default function Prototype() {
           </div>
         ) : null}
 
-        {addTab === "baidu" ? (
-          <div className="ty-add-panel">
-            <div className="ty-demo-banner">
-              <Cloud size={18} weight="fill" />
-              <div>
-                <strong>百度网盘资源面板 · 演示</strong>
-                <p>未连接百度网盘账号，以下为内置示例目录与样例。</p>
+        {addTab === "baidu" && isNativeApp ? (
+          <p className="ty-add-hint">移动端暂不支持本机网盘服务，可使用本地文件或 HTTPS 直链。</p>
+        ) : addTab === "baidu" ? (
+          <div className="ty-add-panel ty-baidu-panel">
+            {baiduAuthMessage ? (
+              <div className="ty-baidu-alert" role="alert">
+                <WarningCircle size={17} weight="fill" />
+                <span>{baiduAuthMessage}</span>
               </div>
-            </div>
-            <button type="button" className="ty-folder-row" onClick={() => setBaiduFolderOpen((v) => !v)} aria-expanded={baiduFolderOpen}>
-              <FolderSimple size={20} weight="fill" />
-              <span className="ty-folder-name">示例目录 / 岛屿乐队 · 现场集</span>
-              <CaretRight size={17} weight="bold" className={baiduFolderOpen ? "is-open" : ""} />
-            </button>
-            {baiduFolderOpen ? (
-              <ul className="ty-sample-list">
-                {DEMO_TRACKS.map((t) => (
-                  <li key={t.id}>
-                    <button type="button" className="ty-sample-row" onClick={() => addBaiduSample(t)}>
-                      <TrackThumb track={t} size={42} />
-                      <span className="ty-track-meta">
-                        <span className="ty-track-title">{t.title}</span>
-                        <span className="ty-track-sub">{t.artist} · {formatTime(t.duration)} · 演示</span>
-                      </span>
-                      <span className="ty-add-mini"><Plus size={16} weight="bold" /></span>
-                    </button>
-                  </li>
-                ))}
-              </ul>
             ) : null}
+
+            {/* ---- Not connected: setup / connect ---- */}
+            {!baiduConnected ? (
+              <>
+                {baiduServiceUnavailable ? (
+                  <div className="ty-baidu-setup">
+                    <span className="ty-baidu-setup-icon"><Cloud size={24} weight="fill" /></span>
+                    <strong>本机网盘服务未运行</strong>
+                    <p>
+                      真实百度网盘需要先启动本机配套服务：在 <code>player</code> 目录执行
+                      <code className="ty-code-block">npm run dev:baidu</code>
+                      ，并在 <code>player/.env</code> 配置 <code>BAIDU_APP_KEY</code> 与
+                      <code> BAIDU_SECRET_KEY</code>（固定端口 127.0.0.1:8787）。
+                    </p>
+                    <button type="button" className="ty-soft-block ty-baidu-retry" onClick={() => void refreshBaiduStatus()}>
+                      <ArrowCounterClockwise size={15} weight="bold" /> 重试连接状态
+                    </button>
+                    <p className="ty-add-hint">
+                      <Info size={14} /> 未配置服务也不影响播放下面的内置演示与本地 / HTTP 音乐。
+                    </p>
+                  </div>
+                ) : !baiduConfigured ? (
+                  <div className="ty-baidu-setup">
+                    <span className="ty-baidu-setup-icon"><Cloud size={24} weight="fill" /></span>
+                    <strong>尚未配置百度网盘应用</strong>
+                    <p>
+                      请在 <code>player/.env</code> 填写 <code>BAIDU_APP_KEY</code>、
+                      <code> BAIDU_SECRET_KEY</code>，然后运行 <code>npm run dev:baidu</code>
+                      启动本机服务。配置完成后即可授权连接。
+                    </p>
+                    <button type="button" className="ty-soft-block ty-baidu-retry" onClick={() => void refreshBaiduStatus()}>
+                      <ArrowCounterClockwise size={15} weight="bold" /> 重新检测
+                    </button>
+                  </div>
+                ) : (
+                  <div className="ty-baidu-connect-card">
+                    <div className="ty-baidu-connect-head">
+                      <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
+                      <div>
+                        <strong>连接百度网盘</strong>
+                        <p>授权后可浏览网盘文件夹，直接播放音视频。</p>
+                      </div>
+                    </div>
+                    {baiduStatus?.error ? (
+                      <p className="ty-field-error"><WarningCircle size={14} /> {baiduStatus.error}</p>
+                    ) : null}
+                    {baiduConnecting ? (
+                      <div className="ty-baidu-waiting">
+                        <SpinnerGap size={18} className="ty-spin" />
+                        <span>等待授权完成…可在新标签页继续，完成后自动连接。</span>
+                        <button type="button" className="ty-text-btn" onClick={cancelBaiduConnecting}>取消</button>
+                      </div>
+                    ) : (
+                      <button type="button" className="ty-primary-block" onClick={startBaiduLogin}>
+                        <Cloud size={18} weight="fill" /> 连接百度网盘
+                      </button>
+                    )}
+                    <button type="button" className="ty-baidu-status-refresh" onClick={() => void refreshBaiduStatus()}>
+                      <ArrowCounterClockwise size={13} weight="bold" /> 复查连接状态
+                    </button>
+                  </div>
+                )}
+
+                {/* Built-in demo stays available and clearly labelled. */}
+                <div className="ty-demo-banner">
+                  <MusicNotes size={18} weight="fill" />
+                  <div>
+                    <strong>内置演示曲目</strong>
+                    <p>无需连接服务，三首本地样例与示意波形可直接试听。</p>
+                  </div>
+                </div>
+                <ul className="ty-sample-list">
+                  {DEMO_TRACKS.map((t) => (
+                    <li key={t.id}>
+                      <button type="button" className="ty-sample-row" onClick={() => addBaiduSample(t)}>
+                        <TrackThumb track={t} size={42} />
+                        <span className="ty-track-meta">
+                          <span className="ty-track-title">{t.title}</span>
+                          <span className="ty-track-sub">{t.artist} · {formatTime(t.duration)} · 内置演示</span>
+                        </span>
+                        <span className="ty-add-mini"><Play size={15} weight="fill" /></span>
+                      </button>
+                    </li>
+                  ))}
+                </ul>
+              </>
+            ) : (
+              /* ---- Connected: roots / folder browser ---- */
+              <>
+                <div className="ty-baidu-connected-bar">
+                  <span className="ty-baidu-connected-state">
+                    <CloudCheck size={17} weight="fill" /> 已连接百度网盘
+                  </span>
+                  <button type="button" className="ty-baidu-logout" onClick={() => void disconnectBaidu()}>
+                    <SignOut size={14} weight="bold" /> 断开
+                  </button>
+                </div>
+
+                {baiduRoots.length > 1 && baiduPathStack.length === 0 ? (
+                  <div className="ty-baidu-roots">
+                    <p className="ty-baidu-section-title">选择授权目录（{baiduRoots.length}）</p>
+                    {baiduRoots.map((root) => (
+                      <button key={root} type="button" className="ty-folder-row" onClick={() => enterBaiduRoot(root)}>
+                        <FolderSimple size={20} weight="fill" />
+                        <span className="ty-folder-name">{root}</span>
+                        <CaretRight size={17} weight="bold" />
+                      </button>
+                    ))}
+                  </div>
+                ) : (
+                  <>
+                    <div className="ty-baidu-breadcrumb">
+                      {baiduPathStack.length > 1 ? (
+                        <button type="button" className="ty-baidu-back" aria-label="返回上级目录" onClick={backBaiduDir}>
+                          <CaretLeft size={17} weight="bold" />
+                        </button>
+                      ) : null}
+                      <span className="ty-baidu-crumb" title={baiduCurrentPath}>
+                        {baiduCurrentPath || baiduStatus.roots[0] || "网盘"}
+                      </span>
+                      <button type="button" className="ty-baidu-refresh-dir" aria-label="刷新目录" onClick={() => baiduCurrentPath && void loadBaiduDir(baiduCurrentPath, 0)}>
+                        <ArrowCounterClockwise size={15} weight="bold" />
+                      </button>
+                    </div>
+
+                    <div className="ty-baidu-list-shell">
+                      <MobileScroll className="ty-sheet-scroll">
+                        {baiduCurrentNode?.error ? (
+                          <div className="ty-baidu-dir-error" role="alert">
+                            <WarningCircle size={18} weight="fill" />
+                            <span>{baiduCurrentNode.error}</span>
+                            <button type="button" className="ty-soft-block" onClick={() => baiduCurrentPath && void loadBaiduDir(baiduCurrentPath, 0)}>
+                              <ArrowCounterClockwise size={14} weight="bold" /> 重试
+                            </button>
+                          </div>
+                        ) : null}
+
+                        {(!baiduCurrentNode || !baiduCurrentNode.loaded) && !baiduCurrentNode?.error ? (
+                          <div className="ty-baidu-loading">
+                            <SpinnerGap size={22} className="ty-spin" /> 正在读取网盘目录…
+                          </div>
+                        ) : null}
+
+                        {baiduCurrentNode?.loaded && baiduCurrentNode.entries.length === 0 && !baiduCurrentNode.error ? (
+                          <div className="ty-empty ty-baidu-empty">
+                            <FolderOpen size={26} />
+                            <span>这个文件夹里没有可播放的音视频</span>
+                          </div>
+                        ) : null}
+
+                        <ul className="ty-baidu-entry-list">
+                          {baiduCurrentNode?.entries.map((entry) =>
+                            entry.isDir ? (
+                              <li key={`d-${entry.id}`}>
+                                <button type="button" className="ty-baidu-entry-row ty-baidu-dir-row" onClick={() => openBaiduDir(entry.path)}>
+                                  <span className="ty-baidu-entry-icon ty-baidu-dir-icon"><FolderSimple size={20} weight="fill" /></span>
+                                  <span className="ty-track-meta">
+                                    <span className="ty-track-title">{entry.name}</span>
+                                    <span className="ty-track-sub">文件夹</span>
+                                  </span>
+                                  <CaretRight size={16} weight="bold" className="ty-baidu-row-caret" />
+                                </button>
+                              </li>
+                            ) : (
+                              <li key={`f-${entry.id}`}>
+                                <button type="button" className="ty-baidu-entry-row" onClick={() => selectBaiduEntry(entry)}>
+                                  <span className="ty-baidu-entry-icon ty-baidu-file-icon">
+                                    {entry.video ? <PlayRectangle size={18} weight="regular" /> : <MusicNotes size={18} weight="fill" />}
+                                  </span>
+                                  <span className="ty-track-meta">
+                                    <span className="ty-track-title">{entry.name}</span>
+                                    <span className="ty-track-sub">
+                                      {formatSize(entry.size)}
+                                      {entry.video ? " · 视频" : " · 音频"}
+                                    </span>
+                                  </span>
+                                  <span className="ty-add-mini"><Play size={15} weight="fill" /></span>
+                                </button>
+                              </li>
+                            ),
+                          )}
+                        </ul>
+
+                        {baiduCurrentNode?.loadingMore ? (
+                          <div className="ty-baidu-loading ty-baidu-load-more">
+                            <SpinnerGap size={18} className="ty-spin" /> 加载中…
+                          </div>
+                        ) : null}
+                        {baiduCurrentNode?.loaded && baiduCurrentNode.nextStart !== null && !baiduCurrentNode.error ? (
+                          <button
+                            type="button"
+                            className="ty-baidu-more-btn"
+                            disabled={baiduCurrentNode.loadingMore}
+                            onClick={loadMoreBaidu}
+                          >
+                            {baiduCurrentNode.loadingMore ? "加载中…" : "加载更多"}
+                          </button>
+                        ) : null}
+                      </MobileScroll>
+                    </div>
+                  </>
+                )}
+              </>
+            )}
           </div>
         ) : null}
 
@@ -1395,7 +2366,7 @@ export default function Prototype() {
             {linkError ? (
               <p className="ty-field-error"><WarningCircle size={14} /> {linkError}</p>
             ) : (
-              <p className="ty-add-hint"><LinkSimple size={14} /> 仅支持可直接访问的 HTTP(S) 音视频地址，不支持网盘分享页。</p>
+              <p className="ty-add-hint"><LinkSimple size={14} /> {isNativeApp ? "请使用可直接访问的 HTTPS 音视频地址。" : "仅支持可直接访问的 HTTP(S) 音视频地址，不支持网盘分享页。"}</p>
             )}
             <button type="submit" className="ty-primary-block">
               <Plus size={17} weight="bold" /> 添加并播放
@@ -1409,7 +2380,7 @@ export default function Prototype() {
         <div className="ty-action-list">
           <button type="button" className="ty-action-row" onClick={() => setSheet("add")}>
             <span className="ty-action-icon"><Plus size={20} weight="bold" /></span>
-            <span className="ty-action-text"><strong>添加资源</strong><small>本地文件、百度网盘示例或 HTTP 直链</small></span>
+            <span className="ty-action-text"><strong>添加资源</strong><small>{isNativeApp ? "仅支持 HTTPS 音视频直链，请使用 https:// 地址。" : "本地文件、百度网盘或 HTTP 直链"}</small></span>
             <CaretRight size={17} />
           </button>
           <button type="button" className="ty-action-row" onClick={() => setSheet("details")}>
@@ -1449,10 +2420,20 @@ export default function Prototype() {
         {current.demo ? (
           <div className="ty-demo-banner ty-detail-demo">
             <Info size={17} />
-            <div><strong>内置演示内容</strong><p>当前播放的是内置样例，未连接百度网盘账号。</p></div>
+            <div><strong>内置演示内容</strong><p>当前播放的是内置演示样例（本地素材与示意波形），不是网盘文件。</p></div>
           </div>
         ) : null}
-        {current.sizeLabel ? <p className="ty-sheet-note">文件大小：{current.sizeLabel}。文件只在本机播放，刷新后需重新选择。</p> : null}
+        {current.kind === "baidu" ? (
+          <div className="ty-demo-banner ty-detail-demo ty-baidu-detail">
+            <Cloud size={17} weight="fill" />
+            <div>
+              <strong>百度网盘 · 真实曲目</strong>
+              <p className="ty-baidu-detail-path">{current.baiduPath ?? current.sourceLabel}</p>
+              {current.sizeLabel ? <p>文件大小：{current.sizeLabel}。</p> : null}
+            </div>
+          </div>
+        ) : null}
+        {current.sizeLabel && current.kind !== "baidu" ? <p className="ty-sheet-note">文件大小：{current.sizeLabel}。文件只在本机播放，刷新后需重新选择。</p> : null}
         <div className="ty-detail-actions">
           <button type="button" className="ty-soft-block" onClick={retryCurrent}><ArrowCounterClockwise size={16} /> 重新加载</button>
           <button type="button" className="ty-soft-block" onClick={() => toggleFavorite(current.id)}>
@@ -1507,7 +2488,13 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* Output */}
-      <BottomSheet open={sheet === "output"} onOpenChange={(o) => setSheet(o ? "output" : null)} title="音频输出" description="按浏览器能力选择设备，或使用系统输出">
+      <BottomSheet
+        open={sheet === "output"}
+        onOpenChange={(o) => setSheet(o ? "output" : null)}
+        title="音频输出"
+        description="先在系统设置配对蓝牙耳机或音箱；返回后自动刷新"
+        snap={0.82}
+      >
         <div className="ty-volume-row">
           <button
             type="button"
@@ -1533,26 +2520,146 @@ export default function Prototype() {
           />
           <span className="ty-volume-value">{muted ? "静音" : `${Math.round(volume * 100)}%`}</span>
         </div>
-        <div className="ty-speed-list">
-          <button type="button" className={`ty-speed-row${outputId === "default" ? " is-active" : ""}`} onClick={() => void chooseOutput("default")}>
-            <SpeakerHigh size={19} />
-            <span>系统默认输出</span>
-            {outputId === "default" ? <Check size={18} weight="bold" /> : null}
+
+        <div className="ty-output-toolbar">
+          <button
+            type="button"
+            className="ty-soft-block ty-output-pick"
+            onClick={() => void pickOutputDevice()}
+            disabled={outputBusy || !outputPickerSupported}
+            aria-describedby="ty-output-pick-hint"
+          >
+            {outputBusy ? <SpinnerGap size={16} className="ty-spin" /> : <SpeakerHigh size={16} weight="bold" />}
+            {outputBusy ? "切换中…" : outputPickerSupported ? "选择音频设备" : "使用系统选择器"}
           </button>
-          {audioOutputs.map((d, i) => (
-            <button
-              key={d.deviceId || i}
-              type="button"
-              className={`ty-speed-row${outputId === d.deviceId ? " is-active" : ""}`}
-              onClick={() => void chooseOutput(d.deviceId)}
-            >
-              <HardDrive size={18} />
-              <span>{d.label || `输出设备 ${i + 1}`}</span>
-              {outputId === d.deviceId ? <Check size={18} weight="bold" /> : null}
-            </button>
-          ))}
+          <button
+            type="button"
+            className="ty-icon-refresh"
+            aria-label="刷新音频输出设备"
+            title="刷新设备列表"
+            onClick={() => void loadOutputs()}
+            disabled={outputBusy}
+          >
+            <ArrowCounterClockwise size={17} weight="bold" />
+          </button>
         </div>
-        {outputHint ? <p className="ty-sheet-note"><Info size={13} /> {outputHint}</p> : null}
+        {!outputPickerSupported ? (
+          <p className="ty-output-inline-hint" id="ty-output-pick-hint">
+            当前浏览器不支持页内设备选择器，可直接点按下方设备切换。
+          </p>
+        ) : null}
+
+        <div className="ty-list-shell ty-output-list-shell" role="listbox" aria-label="音频输出设备">
+          <MobileScroll className="ty-sheet-scroll">
+            <div className="ty-output-rows">
+              <button
+                type="button"
+                role="option"
+                aria-selected={outputId === ""}
+                className={`ty-speed-row${outputId === "" ? " is-active" : ""}`}
+                onClick={() => void chooseOutput("")}
+                disabled={outputBusy}
+              >
+                <SpeakerHigh size={19} />
+                <span>系统默认输出</span>
+                {outputId === "" ? <Check size={18} weight="bold" /> : null}
+              </button>
+              {audioOutputs.map((d, i) => (
+                <button
+                  key={d.deviceId || `out-${i}`}
+                  type="button"
+                  role="option"
+                  aria-selected={outputId === d.deviceId}
+                  className={`ty-speed-row${outputId === d.deviceId ? " is-active" : ""}`}
+                  onClick={() => void chooseOutput(d.deviceId)}
+                  disabled={outputBusy}
+                  title={d.label || `输出设备 ${i + 1}`}
+                >
+                  <HardDrive size={18} />
+                  <span>{d.label || `输出设备 ${i + 1}`}</span>
+                  {outputId === d.deviceId ? <Check size={18} weight="bold" /> : null}
+                </button>
+              ))}
+              {audioOutputs.length === 0 ? (
+                <p className="ty-output-empty">未枚举到已授权输出设备；请确认蓝牙耳机已在系统中连接。</p>
+              ) : null}
+            </div>
+          </MobileScroll>
+        </div>
+        {outputHint ? (
+          <p className="ty-sheet-note" role="status"><Info size={13} /> {outputHint}</p>
+        ) : null}
+
+        <section className="ty-ble-card" aria-labelledby="ty-ble-title">
+          <div className="ty-ble-head">
+            <span className="ty-ble-icon"><Bluetooth size={19} weight="bold" /></span>
+            <div className="ty-ble-heading">
+              <h4 id="ty-ble-title">附近蓝牙设备（BLE）</h4>
+              <p>仅连接低功耗设备，不能切换音乐输出。</p>
+            </div>
+          </div>
+
+          {bleStatus === "connected" && bleDeviceName ? (
+            <div className="ty-ble-state is-connected" role="status">
+              <span className="ty-ble-dot" />
+              <span className="ty-ble-name" title={bleDeviceName}>{bleDeviceName}</span>
+              <span className="ty-ble-tag">已连接</span>
+            </div>
+          ) : null}
+          {bleStatus === "connecting" ? (
+            <div className="ty-ble-state" role="status">
+              <SpinnerGap size={15} className="ty-spin" />
+              <span>{bleDeviceName ? `正在连接 ${bleDeviceName}…` : "正在选择并连接设备…"}</span>
+            </div>
+          ) : null}
+          {bleStatus === "disconnected" && bleDeviceName ? (
+            <div className="ty-ble-state is-disconnected" role="status">
+              <Bluetooth size={15} />
+              <span className="ty-ble-name" title={bleDeviceName}>{bleDeviceName}</span>
+              <span className="ty-ble-tag">已断开</span>
+            </div>
+          ) : null}
+          {bleMessage ? (
+            <p className="ty-ble-message" role="alert"><WarningCircle size={13} /> {bleMessage}</p>
+          ) : null}
+
+          <div className="ty-ble-actions">
+            <button
+              type="button"
+              className="ty-soft-block ty-ble-connect"
+              onClick={() => void connectBleDevice()}
+              disabled={bleStatus === "connecting"}
+            >
+              {bleStatus === "connecting" ? <SpinnerGap size={16} className="ty-spin" /> : <Bluetooth size={16} weight="bold" />}
+              {bleDeviceName && bleStatus !== "connected" ? "选择其他设备" : "发现并连接设备"}
+            </button>
+            {bleStatus === "disconnected" || bleStatus === "error" ? (
+              <button
+                type="button"
+                className="ty-ble-retry"
+                onClick={() => void retryBleConnection()}
+                disabled={bleStatus === "connecting" || !bleDeviceRef.current}
+              >
+                <ArrowCounterClockwise size={14} weight="bold" /> 重试
+              </button>
+            ) : null}
+            {bleStatus === "connected" ? (
+              <button type="button" className="ty-ble-retry" onClick={disconnectBleDevice}>
+                <SignOut size={14} weight="bold" /> 断开
+              </button>
+            ) : null}
+          </div>
+          {!bleSupported ? (
+            <p className="ty-ble-help">
+              请在系统设置 → 蓝牙中配对设备；iOS 可在「设置 → 蓝牙」、Android 可在「设置 → 已连接的设备」查看。
+              网页 BLE 需 Chrome/Edge 与 HTTPS 或 localhost。
+            </p>
+          ) : (
+            <p className="ty-ble-help">
+              提示：音乐请优先在系统设置中配对并连接蓝牙耳机或音箱，返回本面板会自动刷新输出列表。
+            </p>
+          )}
+        </section>
       </BottomSheet>
 
       {/* Queue */}

@@ -2,3 +2,13 @@ node_modules/
 dist/
 test-results/
 playwright-report/
+
+dist-native/
+*.jks
+*.keystore
+*.p12
+*.mobileprovision
+*.cer
+*.p8
+*.provisionprofile
+android/key.properties
