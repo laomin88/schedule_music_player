@@ -1013,20 +1013,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       localStorage.setItem("ty-fnos-favorites", JSON.stringify([...favorites].filter(id => id.startsWith("nas-"))));
     } catch { /* Private browsing. */ }
   }, [favorites]);
-  const catalog = fnos?.catalog;
-  const lastCatalog = useRef(catalog);
-  useEffect(() => {
-    if (!catalog || lastCatalog.current === catalog) return;
-    lastCatalog.current = catalog;
-    const entries = nasTracks(catalog);
-    setTracks(prev => {
-      const existing = new Map(prev.map(t => [t.id, t]));
-      return [...prev.filter(t => t.kind !== "nas"), ...entries.map(t => existing.get(t.id) ?? t)];
-    });
-    if (currentId.startsWith("nas-")) {
-      setSelectedId(entries.some(t => t.id === currentId) ? currentId : "");
-    }
-  }, [catalog, currentId]);
   const background = fnos?.background ?? false;
   const handoff = useRef<{id: string; position: number} | null>(null);
   const [filter, setFilter] = useState<"all" | "fav">("all");
@@ -1766,6 +1752,33 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     bufferRef.current?.abort();
     audioRef.current?.pause();
   }, []);
+
+  // Refresh the NAS library from the host catalog. When the refreshed catalog
+  // no longer contains the selected NAS track, cancel the playback that was
+  // waiting on it (metadata wait, play intent, scheduled limit, handoff) before
+  // the selection falls back to another track, so the fallback cannot start
+  // playing in its place.
+  const catalog = fnos?.catalog;
+  const lastCatalog = useRef(catalog);
+  useEffect(() => {
+    if (!catalog || lastCatalog.current === catalog) return;
+    lastCatalog.current = catalog;
+    const entries = nasTracks(catalog);
+    setTracks(prev => {
+      const existing = new Map(prev.map(t => [t.id, t]));
+      return [...prev.filter(t => t.kind !== "nas"), ...entries.map(t => existing.get(t.id) ?? t)];
+    });
+    if (!currentId.startsWith("nas-")) return;
+    if (entries.some(t => t.id === currentId)) {
+      setSelectedId(currentId);
+      return;
+    }
+    pauseMedia();
+    pendingPlayRef.current = null;
+    setPlayLimit(null);
+    if (handoff.current?.id === currentId) handoff.current = null;
+    setSelectedId("");
+  }, [catalog, currentId, pauseMedia, setPlayLimit]);
 
   // One persistent playsInline media element: switching 只听/视频 never reloads.
   useEffect(() => {
