@@ -7,6 +7,9 @@ import {
   type CSSProperties,
   type PointerEvent as ReactPointerEvent,
 } from "react";
+import { ackShare, importShare, listImports, removeImport, watchShares, type Item } from "./share/client";
+import { extractShareUrl } from "./share/resolver";
+import type { Pending, Phase } from "./share/contracts";
 import WaveSurfer from "wavesurfer.js";
 import {
   CaretDown,
@@ -61,7 +64,10 @@ import {
 /* ---------------------------------- types --------------------------------- */
 const isNativeApp = document.documentElement.hasAttribute("data-native");
 
-type SourceKind = "demo" | "local" | "baidu" | "http";
+const shareLabels = { douyin: "抖音", xiaohongshu: "小红书", file: "系统分享" };
+const phaseLabels = { resolving: "正在解析作品…", downloading: "正在下载到本机…", saving: "正在保存…" };
+type ShareJob = Pending & { title?: string };
+type SourceKind = Item["platform"] | "demo" | "local" | "baidu" | "http";
 type Mode = "listen" | "video";
 type PlayMode = "normal" | "shuffle" | "repeat-one" | "repeat-all";
 const PLAY_MODE_ORDER: PlayMode[] = ["normal", "shuffle", "repeat-one", "repeat-all"];
@@ -422,7 +428,19 @@ function Waveform({
 
 /* --------------------------------- pieces --------------------------------- */
 
+function shareTrack(item: Item): Track {
+  return {
+    id: item.key, kind: item.platform, title: item.title,
+    artist: item.author || "已下载", sourceLabel: shareLabels[item.platform],
+    duration: item.duration, video: item.video, src: item.src,
+    blobUrl: item.src.startsWith("blob:") ? item.src : undefined,
+    sizeLabel: formatSize(item.bytes), peaks: makePeaks(item.bytes),
+  };
+}
+
 function SourceBadge({ kind, demo }: { kind: SourceKind; demo?: boolean }) {
+  if (kind === "douyin" || kind === "xiaohongshu" || kind === "file")
+    return <span className="ty-badge ty-badge-http"><HardDrive size={11} /> {shareLabels[kind]}</span>;
   if (kind === "local")
     return (
       <span className="ty-badge ty-badge-local">
@@ -537,6 +555,12 @@ export default function Prototype() {
   const [linkUrl, setLinkUrl] = useState("");
   const [linkTitle, setLinkTitle] = useState("");
   const [linkError, setLinkError] = useState("");
+  const [jobs, setJobs] = useState<ShareJob[]>([]);
+  const [phase, setPhase] = useState<Phase | null>(null);
+  const [shareError, setShareError] = useState("");
+  const [retry, setRetry] = useState(0);
+  const [restored, setRestored] = useState(false);
+  const job = jobs[0];
   const [libraryQuery, setLibraryQuery] = useState("");
   const [baiduFolderOpen, setBaiduFolderOpen] = useState(false);
 
@@ -1157,6 +1181,73 @@ export default function Prototype() {
     [showToast],
   );
 
+  useEffect(() => {
+    let active = true;
+    let unsubscribe: (() => void) | undefined;
+    void listImports().then(items => {
+      for (const item of items) {
+        if (!item.src.startsWith("blob:")) continue;
+        if (active) objectUrlsRef.current.add(item.src);
+        else URL.revokeObjectURL(item.src);
+      }
+      if (active) addTracks(items.map(shareTrack), { autoplayFirst: false, dedupe: true });
+    }).catch(() => {
+      if (active) showToast("无法读取已下载的作品", "请检查本机存储空间或权限。");
+    }).finally(() => {
+      if (!active) return;
+      setRestored(true);
+      unsubscribe = watchShares(item => setJobs(prev => [...prev, item]),
+        () => showToast("读取系统分享失败，请重新分享。"));
+    });
+    return () => { active = false; unsubscribe?.(); };
+  }, [addTracks, showToast]);
+
+  const finishJob = useCallback((item: ShareJob) => {
+    if (item.id) void ackShare(item.id).catch(() => showToast("未能清理分享记录"));
+    setJobs(prev => prev.filter(entry => entry !== item));
+    setPhase(null);
+    setShareError("");
+  }, [showToast]);
+
+  useEffect(() => {
+    if (!job || !restored) return;
+    const task = new AbortController();
+    const openImport = () => {
+      keyboard.hide();
+      setAddTab("link");
+      setSheet("add");
+    };
+    openImport();
+    setLinkError("");
+    setShareError("");
+    void importShare(job, next => {
+      if (!task.signal.aborted) setPhase(next);
+    }, task.signal, job.title).then(item => {
+      const duplicate = tracksRefForError.current.some(t => t.id === item.key);
+      if ((task.signal.aborted || duplicate) && item.src.startsWith("blob:")) URL.revokeObjectURL(item.src);
+      if (task.signal.aborted) return;
+      if (duplicate) {
+        showToast("已在媒体库中", item.title);
+      } else {
+        const track = shareTrack(item);
+        if (track.blobUrl) objectUrlsRef.current.add(track.blobUrl);
+        addTracks([track], { dedupe: true });
+        setLibraryQuery("");
+      }
+      if (!job.id) { setLinkUrl(""); setLinkTitle(""); }
+      setSheet(current => current === "add" ? null : current);
+      finishJob(job);
+    }).catch(error => {
+      if (task.signal.aborted) return;
+      setPhase(null);
+      setShareError(error instanceof Error && /[一-龥]/.test(error.message)
+        ? error.message : "导入失败，请检查网络和本机存储后重试。");
+      openImport();
+    });
+    return () => task.abort();
+    // The keyboard hook creates a new wrapper on every native render.
+  }, [job, retry, restored, addTracks, showToast, finishJob]);
+
   /** Select one real baidu entry: dedupe by session+fs_id and play via shared path. */
   const selectBaiduEntry = useCallback(
     (entry: BaiduEntry) => {
@@ -1233,13 +1324,21 @@ export default function Prototype() {
 
   const submitLink = () => {
     keyboard.hide();
+    if (job) {
+      if (shareError) setRetry(n => n + 1);
+      return;
+    }
+    if (extractShareUrl(linkUrl)) {
+      setJobs(prev => [...prev, { id: "", text: linkUrl, title: linkTitle }]);
+      return;
+    }
     const url = validateHttpUrl(linkUrl);
     if (isNativeApp && url?.startsWith("http:")) {
       setLinkError("手机应用仅支持 HTTPS 音视频直链，请使用 https:// 地址。");
       return;
     }
     if (!url) {
-      setLinkError("请输入以 http:// 或 https:// 开头的音视频直链。");
+      setLinkError("请粘贴含抖音或小红书链接的分享文案，或音视频直链。");
       return;
     }
     // Extensionless addresses and an empty title are both allowed.
@@ -1654,7 +1753,12 @@ export default function Prototype() {
     void el.play().catch(() => setLoadError("仍无法播放，请更换来源或文件。"));
   };
 
-  const removeTrack = (id: string) => {
+  const removeTrack = async (id: string) => {
+    const track = tracks.find(t => t.id === id);
+    if (track && track.kind in shareLabels) {
+      try { await removeImport(id); }
+      catch { showToast("移除下载失败，请重试。"); return; }
+    }
     setTracks((prev) => {
       const idx = prev.findIndex((t) => t.id === id);
       const next = prev.filter((t) => t.id !== id);
@@ -1825,7 +1929,7 @@ export default function Prototype() {
             }
           }}
         >
-          {current.kind === "local" ? (
+          {current.kind === "local" || current.kind in shareLabels ? (
             <>
               <HardDrive size={19} weight="fill" className="ty-sub-cloud" />
               <span>{current.sourceLabel}</span>
@@ -1982,7 +2086,7 @@ export default function Prototype() {
       {/* ============================== Sheets ============================== */}
 
       {/* Library */}
-      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description="内置演示、本地文件、百度网盘与 HTTP 直链">
+      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description="本地文件、百度网盘、分享作品与音视频直链">
         <button type="button" className="sheet-close" aria-label="关闭媒体库" onClick={() => { keyboard.hide(); setSheet(null); }}><X size={18}/></button>
               <div className="ty-sheet-search">
           <MagnifyingGlass size={17} />
@@ -2020,8 +2124,8 @@ export default function Prototype() {
           </button>
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("link"); setSheet("add"); }}>
             <span className="ty-source-icon ty-source-http"><LinkSimple size={22} weight="bold" /></span>
-            <span className="ty-source-name">HTTP 链接</span>
-            <span className="ty-source-desc">音视频直链</span>
+            <span className="ty-source-name">分享与链接</span>
+            <span className="ty-source-desc">抖音 · 小红书 · 直链</span>
           </button>
         </div>
 
@@ -2074,7 +2178,7 @@ export default function Prototype() {
           </MobileScroll>
         </div>
         <p className="ty-sheet-note">
-          <Info size={13} /> 三首内置演示为本地样例与示意波形；本机文件只在当前页面播放，刷新后需重新选择。
+          <Info size={13} /> 分享作品会保存在本机，手动选择的本地文件刷新后需重新选择。
         </p>
       </BottomSheet>
 
@@ -2084,11 +2188,12 @@ export default function Prototype() {
           {([
             ["local", "本地文件", UploadSimple],
             ["baidu", "百度网盘", Cloud],
-            ["link", "HTTP 链接", LinkSimple],
+            ["link", "分享与链接", LinkSimple],
           ] as const).map(([key, label, Icon]) => (
             <button
               key={key}
               type="button"
+              aria-label={key === "link" ? "分享与链接 · HTTP 链接" : label}
               className={`ty-tab${addTab === key ? " is-active" : ""}`}
               onClick={() => {
                 keyboard.hide();
@@ -2340,37 +2445,45 @@ export default function Prototype() {
             }}
           >
             <label className="ty-field">
-              <span className="ty-field-label">音视频直链</span>
+              <span className="ty-field-label">分享文案或音视频直链</span>
               <KeyboardInput
-                value={linkUrl}
+                disabled={!!job}
+                value={job?.name || job?.text || linkUrl}
                 onChange={(e) => {
                   setLinkUrl(e.target.value);
                   setLinkError("");
                 }}
-                placeholder="https://example.com/song.mp3"
-                inputMode="url"
+                placeholder="粘贴抖音、小红书分享文案或链接"
+                inputMode="text"
                 autoCapitalize="off"
                 autoCorrect="off"
-                aria-label="音视频直链"
+                aria-label="分享文案或音视频直链"
               />
             </label>
             <label className="ty-field">
               <span className="ty-field-label">名称（可选）</span>
               <KeyboardInput
-                value={linkTitle}
+                disabled={!!job}
+                value={job ? (job.title ?? "") : linkTitle}
                 onChange={(e) => setLinkTitle(e.target.value)}
                 placeholder="例如：夏夜 Live"
                 aria-label="资源名称"
               />
             </label>
-            {linkError ? (
-              <p className="ty-field-error"><WarningCircle size={14} /> {linkError}</p>
+            {shareError || linkError ? (
+              <p className="ty-field-error" role="alert"><WarningCircle size={14} /> {shareError || linkError}</p>
             ) : (
-              <p className="ty-add-hint"><LinkSimple size={14} /> {isNativeApp ? "请使用可直接访问的 HTTPS 音视频地址。" : "仅支持可直接访问的 HTTP(S) 音视频地址，不支持网盘分享页。"}</p>
+              <p className="ty-add-hint" role="status"><LinkSimple size={14} />
+                {phase ? phaseLabels[phase] : "抖音、小红书公开作品会下载到本机。音视频直链在线播放。"}
+              </p>
             )}
-            <button type="submit" className="ty-primary-block">
-              <Plus size={17} weight="bold" /> 添加并播放
-            </button>
+            <div className="ty-import-actions">
+              {job && <button type="button" className="ty-soft-block" disabled={phase === "saving"}
+                onClick={() => finishJob(job)}>{shareError ? "放弃" : "取消"}</button>}
+              <button type="submit" className="ty-primary-block" disabled={!!job && !shareError}>
+                {shareError ? "重试" : job ? "导入中…" : extractShareUrl(linkUrl) ? "下载并播放" : "添加并播放"}
+              </button>
+            </div>
           </form>
         ) : null}
       </BottomSheet>
@@ -2380,7 +2493,7 @@ export default function Prototype() {
         <div className="ty-action-list">
           <button type="button" className="ty-action-row" onClick={() => setSheet("add")}>
             <span className="ty-action-icon"><Plus size={20} weight="bold" /></span>
-            <span className="ty-action-text"><strong>添加资源</strong><small>{isNativeApp ? "仅支持 HTTPS 音视频直链，请使用 https:// 地址。" : "本地文件、百度网盘或 HTTP 直链"}</small></span>
+            <span className="ty-action-text"><strong>添加资源</strong><small>本地文件、抖音、小红书分享或音视频直链</small></span>
             <CaretRight size={17} />
           </button>
           <button type="button" className="ty-action-row" onClick={() => setSheet("details")}>
@@ -2433,7 +2546,7 @@ export default function Prototype() {
             </div>
           </div>
         ) : null}
-        {current.sizeLabel && current.kind !== "baidu" ? <p className="ty-sheet-note">文件大小：{current.sizeLabel}。文件只在本机播放，刷新后需重新选择。</p> : null}
+        {current.sizeLabel && current.kind !== "baidu" ? <p className="ty-sheet-note">文件大小：{current.sizeLabel}。{current.kind in shareLabels ? "已保存到本机，移除曲目将同时删除下载。" : "文件只在本机播放，刷新后需重新选择。"}</p> : null}
         <div className="ty-detail-actions">
           <button type="button" className="ty-soft-block" onClick={retryCurrent}><ArrowCounterClockwise size={16} /> 重新加载</button>
           <button type="button" className="ty-soft-block" onClick={() => toggleFavorite(current.id)}>

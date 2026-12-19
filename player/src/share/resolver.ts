@@ -34,9 +34,9 @@ export class ShareResolveError extends Error {
 const MESSAGES: Record<ShareResolveErrorCode, string> = {
   NO_LINK: '没有识别到抖音或小红书分享链接，请复制完整的分享文本后重试。',
   UNSUPPORTED_PLATFORM: '仅支持抖音和小红书的分享链接。',
-  RESTRICTED: '该作品需要登录、存在访问验证或已被限制，暂时无法解析；请在官方 App 或浏览器中确认可公开访问后再试。',
+  RESTRICTED: '作品需要登录或验证，暂时无法解析。请确认作品可公开访问后重试。',
   NOT_FOUND: '没有找到对应的作品，链接可能已失效或作品已删除。',
-  IMAGE_POST: '这是图文作品，暂不支持导入图片；请分享视频或音频作品。',
+  IMAGE_POST: '这篇图文没有可导入的音视频，请换一个作品。',
   NO_MEDIA: '没有在该作品中找到可下载的视频或音频资源，可能已被删除或限制。',
 };
 
@@ -52,28 +52,9 @@ export const PAGE_HOST_SUFFIXES: Record<SharePlatform, readonly string[]> = {
   xiaohongshu: ['xhslink.com', 'xiaohongshu.com'],
 };
 
-/** 媒体 / 媒体网关可信域名后缀（含字节、小红书 CDN 与 playwm 跳转网关）。 */
-export const MEDIA_HOST_SUFFIXES: readonly string[] = [
-  // 抖音 / 字节系
-  'douyinvod.com',
-  'douyin.com',
-  'douyinpic.com',
-  'iesdouyin.com',
-  'bytecdn.cn',
-  'byteimg.com',
-  'bytevcloud.com',
-  'douyinstatic.com',
-  'snssdk.com',
-  'amemv.com',
-  'pstatp.com',
-  'ibytedtos.com',
-  'bytedance.net',
-  // 小红书
-  'xhscdn.com',
-  'xhscdn.net',
-  'xiaohongshu.com',
-  'xhslink.com',
-  'sns-img.com',
+const MEDIA_HOST_SUFFIXES = [
+  'douyinvod.com', 'idouyinvod.com', 'douyin.com', 'iesdouyin.com', 'douyinstatic.com',
+  'bytecdn.cn', 'bytevcloud.com', 'xhscdn.com', 'xhscdn.net', 'xiaohongshu.com',
 ];
 
 export function hostMatchesSuffix(hostname: string, suffixes: readonly string[]): boolean {
@@ -81,51 +62,29 @@ export function hostMatchesSuffix(hostname: string, suffixes: readonly string[])
   return suffixes.some((s) => host === s || host.endsWith(`.${s}`));
 }
 
-/** 判断媒体 URL 是否为可信 HTTPS 地址；已知平台的 http 链接升级为 https。 */
-export function isAllowedMediaUrl(raw: string): boolean {
-  return sanitizeMediaUrl(raw) !== null;
-}
-
-function sanitizeMediaUrl(raw: unknown): string | null {
-  if (typeof raw !== 'string') return null;
-  const value = raw.trim();
-  if (!value || /[\s<>"'\\]/.test(value)) return null;
-  let url: URL;
-  try {
-    url = new URL(value);
-  } catch {
-    return null;
+/** 每次请求和重定向均检查，公开页面内的旧 HTTP CDN 地址统一升级。 */
+export function checkedUrl(raw: string, media: boolean): URL {
+  if (!/^https?:\/\//i.test(raw) || /[\s<>"\\]/.test(raw)) fail('UNSUPPORTED_PLATFORM');
+  const url = new URL(raw);
+  if (url.port || url.username || url.password) fail('UNSUPPORTED_PLATFORM');
+  const gateway = url.hostname === 'aweme.snssdk.com' && /^\/aweme\/v1\/playwm\/?$/.test(url.pathname);
+  if (media ? !gateway && !hostMatchesSuffix(url.hostname, MEDIA_HOST_SUFFIXES) : !detectPlatform(url.hostname)) {
+    fail('UNSUPPORTED_PLATFORM');
   }
-  if (url.protocol === 'http:') {
-    // 已知平台域名允许 http -> https 升级；其余 http 一律拒绝。
-    if (!hostMatchesSuffix(url.hostname, MEDIA_HOST_SUFFIXES)) return null;
-    url.protocol = 'https:';
-  } else if (url.protocol !== 'https:') {
-    return null;
-  }
-  if (!hostMatchesSuffix(url.hostname, MEDIA_HOST_SUFFIXES)) return null;
-  return url.toString();
+  url.protocol = 'https:';
+  url.hash = '';
+  return url;
 }
-
-// ---- 分享文本 / URL 提取 ----
 
 const URL_IN_TEXT_RE =
-  /https?:\/\/[^\s<>"'`\\]+|(?:[a-z0-9-]+\.)?(?:douyin\.com|iesdouyin\.com|xhslink\.com|xiaohongshu\.com)\/[^\s<>"'`\\，。！？；：、）】》」』…]+/i;
+  /https?:\/\/[^\s<>"'，。！？；：、）】》」』…]+|(?:^|[^a-z0-9_.@:/-])((?:[a-z0-9-]+\.)?(?:douyin\.com|iesdouyin\.com|xhslink\.com|xiaohongshu\.com)\/[^\s<>"'，。！？；：、）】》」』…]+)/gi;
 
-const TRAILING_PUNCT_RE = /[.,!?;:)\]}'"’”」』》）】。，！？；：、…~～·]+$/;
-
-/**
- * 从任意分享文本中提取第一个链接，去除尾部标点。
- * 保留 query（含 xsec_token 等签名参数）与 hash 之外的原始路径。
- * 支持带协议的长 / 短链，以及省略协议的 v.douyin.com、xhslink.com 短链。
- */
 export function extractShareUrl(text: string): string | null {
-  if (typeof text !== 'string' || !text) return null;
-  const match = text.match(URL_IN_TEXT_RE);
-  if (!match) return null;
-  let url = match[0].replace(TRAILING_PUNCT_RE, '');
-  if (!/^https?:\/\//i.test(url)) url = `https://${url}`;
-  return url || null;
+  for (const match of text.matchAll(URL_IN_TEXT_RE)) {
+    const raw = (match[1] ? 'https://' + match[1] : match[0]).replace(/[.,!?;:)\]}'”’～~·]+$/, '');
+    try { return checkedUrl(raw, false).href; } catch { /* 跳过文案中的其他站点 */ }
+  }
+  return null;
 }
 
 function detectPlatform(hostname: string): SharePlatform | null {
@@ -324,7 +283,7 @@ function isAweme(v: JsonValue): v is JsonObject {
   return (
     isObject(v) &&
     (typeof v.aweme_id === 'string' || typeof v.aweme_id === 'number') &&
-    (isObject(v.video) || Array.isArray(v.images))
+    (isObject(v.video) || isObject(v.music) || Array.isArray(v.images))
   );
 }
 
@@ -345,7 +304,7 @@ function collectAwemeItems(root: JsonValue): JsonObject[] {
 function pickAweme(items: JsonObject[], id: string | null): JsonObject | null {
   if (id) {
     const hit = items.find((it) => String(it.aweme_id) === id);
-    if (hit) return hit;
+    return hit ?? null;
   }
   // 页面内只有当前作品时才直接采用；存在多个且无法按 ID 确认时绝不猜测（防推荐视频）。
   if (items.length === 1) return items[0];
@@ -418,7 +377,7 @@ function parseDouyinWork(html: string, id: string | null): RawWork | null {
   const ogVideo =
     metaContent(html, 'og:video:secure_url') ??
     metaContent(html, 'og:video:url') ??
-    metaContent(html, 'og:video') ??
+    metaContent(html, 'og:video') ?? metaContent(html, 'og:audio') ??
     metaContent(html, 'twitter:player:stream');
   const ldUrls = extractJsonLd(html).flatMap((item) => collectContentUrls(item));
   const mediaUrls = [...(ogVideo ? [ogVideo] : []), ...ldUrls];
@@ -429,19 +388,18 @@ function parseDouyinWork(html: string, id: string | null): RawWork | null {
 }
 
 function findXhsNote(root: JsonValue, id: string | null): JsonObject | null {
-  let detailMap: JsonObject | null = null;
+  const maps: JsonObject[] = [];
   walkJson(root, (v) => {
-    if (isObject(v) && isObject(v.noteDetailMap)) detailMap = v.noteDetailMap;
+    if (isObject(v) && isObject(v.noteDetailMap)) maps.push(v.noteDetailMap);
   });
-  if (detailMap) {
-    if (id && isObject(detailMap[id])) {
-      const entry = detailMap[id] as JsonObject;
-      if (isObject(entry.note)) return entry.note;
-    }
-    for (const key of Object.keys(detailMap)) {
-      const entry = detailMap[key] as JsonObject;
-      if (isObject(entry.note)) return entry.note;
-      if (isXhsNote(entry)) return entry;
+  for (const detailMap of maps) {
+    for (const [key, entry] of Object.entries(detailMap)) {
+      if (id && key.toLowerCase() !== id) continue;
+      if (!isObject(entry)) continue;
+      const note = isObject(entry.note) ? entry.note : entry;
+      const noteId = String(note.noteId ?? note.id ?? key).toLowerCase();
+      if (id && noteId !== id) continue;
+      if (isXhsNote(note)) return note;
     }
   }
   // 旧版 / 其它内联结构：深搜当前笔记对象。
@@ -461,7 +419,7 @@ function findXhsNote(root: JsonValue, id: string | null): JsonObject | null {
 function isXhsNote(v: JsonValue): v is JsonObject {
   if (!isObject(v)) return false;
   const hasVideo = isObject(v.video) && (isObject(v.video.media) || isObject(v.video.stream));
-  return hasVideo || Array.isArray(v.imageList) || typeof v.title === 'string';
+  return hasVideo || Array.isArray(v.imageList) || isObject(v.audio);
 }
 
 function xhsStreamUrls(note: JsonObject): string[] {
@@ -484,12 +442,14 @@ function xhsStreamUrls(note: JsonObject): string[] {
   // 兼容个别结构直接给出的 media.url / url_list。
   addrUrls(media.url, urls);
   addrUrls(video.url, urls);
+  if (isObject(note.audio)) addrUrls(note.audio.url ?? note.audio.playUrl, urls);
   return urls;
 }
 
 function parseXhsWork(html: string, id: string | null): RawWork | null {
-  const stateRaw = extractAssignment(html, 'window.__INITIAL_STATE__');
-  if (stateRaw) {
+  for (const marker of ['window.__INITIAL_STATE__', 'window.__SETUP_SERVER_STATE__']) {
+    const stateRaw = extractAssignment(html, marker);
+    if (!stateRaw) continue;
     let state: JsonValue | null = null;
     try {
       state = parseLooseJson(stateRaw);
@@ -521,7 +481,7 @@ function parseXhsWork(html: string, id: string | null): RawWork | null {
   const ogVideo =
     metaContent(html, 'og:video:secure_url') ??
     metaContent(html, 'og:video:url') ??
-    metaContent(html, 'og:video');
+    metaContent(html, 'og:video') ?? metaContent(html, 'og:audio');
   const ldUrls = extractJsonLd(html).flatMap((item) => collectContentUrls(item));
   const mediaUrls = [...(ogVideo ? [ogVideo] : []), ...ldUrls];
   if (mediaUrls.length > 0) {
@@ -555,8 +515,9 @@ function buildCandidates(urls: string[], referer: string): Candidate[] {
   const seen = new Set<string>();
   const candidates: Candidate[] = [];
   for (const raw of urls) {
-    const safe = sanitizeMediaUrl(raw);
-    if (!safe || seen.has(safe)) continue;
+    let safe: string;
+    try { safe = checkedUrl(raw, true).href; } catch { continue; }
+    if (seen.has(safe)) continue;
     seen.add(safe);
     candidates.push({ url: safe, referer });
   }
@@ -565,8 +526,7 @@ function buildCandidates(urls: string[], referer: string): Candidate[] {
 
 function mobileShareUrl(platform: SharePlatform, id: string, token: string | null): string {
   if (platform === 'douyin') {
-    const base = `https://www.iesdouyin.com/share/video/${id}`;
-    return token ? `${base}?xsec_token=${encodeURIComponent(token)}` : base;
+    return `https://www.iesdouyin.com/share/video/${id}/`;
   }
   const base = `https://www.xiaohongshu.com/explore/${id}`;
   const params = new URLSearchParams();
@@ -590,79 +550,34 @@ export async function resolveShare(
   const rawUrl = extractShareUrl(text);
   if (!rawUrl) fail('NO_LINK');
 
-  let inputUrl: URL;
-  try {
-    inputUrl = new URL(rawUrl);
-  } catch {
-    fail('NO_LINK');
-  }
+  const inputUrl = checkedUrl(rawUrl, false);
+  const platform = detectPlatform(inputUrl.hostname)!;
+  const getId = platform === 'douyin' ? extractDouyinId : extractXhsId;
+  const parse = platform === 'douyin' ? parseDouyinWork : parseXhsWork;
+  const getPage = async (url: string) => {
+    const page = await fetchPage(url);
+    const final = checkedUrl(page.url, false);
+    if (detectPlatform(final.hostname) !== platform) fail('UNSUPPORTED_PLATFORM');
+    return { html: page.html, final };
+  };
+  let { html, final } = await getPage(rawUrl);
+  const id = getId(inputUrl) ?? getId(final);
+  if (id && getId(final) && id !== getId(final)) fail('NOT_FOUND');
+  let work = parse(html, id);
 
-  let platform = detectPlatform(inputUrl.hostname);
-  let id =
-    (platform === 'douyin' ? extractDouyinId(inputUrl) : platform === 'xiaohongshu' ? extractXhsId(inputUrl) : null);
-  let token = inputUrl.searchParams.get('xsec_token');
-
-  const first = await fetchPage(rawUrl);
-  const finalHref = first?.url || rawUrl;
-  let finalUrl: URL;
-  try {
-    finalUrl = new URL(finalHref);
-  } catch {
-    finalUrl = inputUrl;
-  }
-
-  platform ??= detectPlatform(finalUrl.hostname);
-  if (!platform) fail('UNSUPPORTED_PLATFORM');
-
-  const finalId =
-    platform === 'douyin' ? extractDouyinId(finalUrl) : extractXhsId(finalUrl);
-  id ??= finalId;
-  token ??= finalUrl.searchParams.get('xsec_token');
-  // 短链落地页可能把签名放在最终 URL；合并两侧 token。
-  if (!token) token = inputUrl.searchParams.get('xsec_token');
-
-  let work =
-    platform === 'douyin'
-      ? parseDouyinWork(first.html ?? '', id)
-      : parseXhsWork(first.html ?? '', id);
-  let referer = `${finalUrl.origin}/`;
-
-  // 图文作品在首屏即可确认，无需再请求移动页。
-  if (work?.imagePost) fail('IMAGE_POST');
-
-  // 兜底：已知作品 ID 但首屏没有内联数据（常见于 www.douyin.com 桌面壳 / 风控壳），
-  // 访问一次公开移动分享页。
-  if ((!work || work.mediaUrls.length === 0) && id) {
-    const mobileUrl = mobileShareUrl(platform, id, token);
-    const alreadyMobile =
-      platform === 'douyin'
-        ? /iesdouyin\.com\/share\/(video|note)\//.test(finalUrl.href)
-        : /xiaohongshu\.com\/(explore|discovery\/item|note)\//.test(finalUrl.href);
-    if (!alreadyMobile || finalUrl.href !== mobileUrl) {
-      const second = await fetchPage(mobileUrl);
-      let secondUrl: URL;
-      try {
-        secondUrl = new URL(second?.url || mobileUrl);
-      } catch {
-        secondUrl = new URL(mobileUrl);
-      }
-      const secondWork =
-        platform === 'douyin'
-          ? parseDouyinWork(second.html ?? '', id)
-          : parseXhsWork(second.html ?? '', id);
-      if (secondWork) {
-        work = secondWork;
-        referer = `${secondUrl.origin}/`;
-      }
+  if (id && !work?.imagePost && !work?.mediaUrls.length && !detectBlocked(html, platform)) {
+    const other = mobileShareUrl(platform, id, final.searchParams.get('xsec_token') ?? inputUrl.searchParams.get('xsec_token'));
+    if (other !== final.href) {
+      ({ html, final } = await getPage(other));
+      if (getId(final) && getId(final) !== id) fail('NOT_FOUND');
+      work = parse(html, id);
     }
   }
-
   if (work?.imagePost) fail('IMAGE_POST');
-
-  const candidates = buildCandidates(work?.mediaUrls ?? [], referer);
+  const candidates = buildCandidates(work?.mediaUrls ?? [], final.origin + '/');
 
   if (candidates.length === 0) {
-    const blocked = detectBlocked(first.html ?? '', platform);
+    const blocked = detectBlocked(html, platform);
     if (blocked) fail(blocked);
     if (work && work.id && /不存在|删除/.test(work.title ?? '')) fail('NOT_FOUND');
     fail('NO_MEDIA');
@@ -673,7 +588,7 @@ export async function resolveShare(
 
   const fallbackTitle =
     platform === 'douyin' ? `抖音作品 ${resolvedId}` : `小红书笔记 ${resolvedId}`;
-  const title = work?.title?.trim() || fallbackTitle;
+  const title = work?.title?.trim().slice(0, 160) || fallbackTitle;
   const author = work?.author?.trim() || undefined;
 
   const meta: Meta = {
