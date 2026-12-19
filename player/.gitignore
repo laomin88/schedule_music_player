@@ -12,3 +12,5 @@ dist-native/
 *.p8
 *.provisionprofile
 android/key.properties
+
+dist-fnos/

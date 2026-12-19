@@ -1,0 +1,40 @@
+import { execFileSync } from 'node:child_process';
+import { cpSync, mkdirSync, readFileSync, writeFileSync, rmSync } from 'node:fs';
+import { resolve } from 'node:path';
+import { build } from 'vite';
+import react from '@vitejs/plugin-react';
+
+const dir = import.meta.dirname;
+const out = resolve(dir, '../dist-fnos');
+const stage = resolve(out, 'package');
+const app = resolve(stage, 'app');
+rmSync(stage, { recursive: true, force: true });
+cpSync(resolve(dir, 'package'), stage, { recursive: true, filter: p => !p.endsWith('.DS_Store') });
+for (const event of ['install', 'upgrade', 'uninstall', 'config']) {
+  for (const step of ['init', 'callback']) {
+    writeFileSync(resolve(stage, 'cmd', event + '_' + step), '#!/bin/bash\nexit 0\n', { mode: 0o755 });
+  }
+}
+for (const file of ['fnos/server.mjs', 'fnos/audio.mjs', 'fnos/engine.mjs', 'src/schedule.ts']) {
+  cpSync(resolve(dir, '..', file), resolve(app, file));
+}
+cpSync(resolve(dir, '../../LICENSE'), resolve(app, 'LICENSE'));
+const player = resolve(dir, '../public/assets/player');
+cpSync(resolve(player, 'tide.m4a'), resolve(app, 'tide.m4a'));
+mkdirSync(resolve(app, 'ui/images'), { recursive: true });
+for (const size of [64, 256]) {
+  const file = resolve(stage, size === 64 ? 'ICON.PNG' : 'ICON_256.PNG');
+  execFileSync('ffmpeg', ['-loglevel','error','-i',resolve(player, 'disc.png'),'-vf','scale=' + size + ':' + size, '-frames:v','1',file]);
+  cpSync(file, resolve(app, 'ui/images/icon_' + size + '.png'));
+}
+await build({
+  configFile: false, root: resolve(dir, 'ui'), base: '/app/tingyu/', publicDir: false,
+  plugins: [react()], build: { outDir: resolve(app, 'www'), emptyOutDir: true },
+});
+const version = /^version=(.+)$/m.exec(readFileSync(resolve(stage, 'manifest'), 'utf8'))[1];
+if (!process.argv.includes('--preview')) {
+  execFileSync(process.env.FNPACK || 'fnpack', ['build', '--nosign'], { cwd: stage, stdio: 'inherit' });
+  const fpk = resolve(out, 'tingyu-' + version + '-x86.fpk');
+  cpSync(resolve(stage,'tingyu.fpk'), fpk);
+  console.log(fpk);
+}

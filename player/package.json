@@ -20,7 +20,10 @@
     "test:native": "npm run build:native && playwright test -c playwright.native.config.ts",
     "sync:native": "npm run build:native && cap sync",
     "open:android": "cap open android",
-    "open:ios": "cap open ios"
+    "open:ios": "cap open ios",
+    "build:fnos": "npm run check:runtime && node fnos/build.mjs",
+    "test:fnos": "node --test fnos/tests/*.test.mjs",
+    "preview:fnos": "npm run build:fnos -- --preview && node fnos/preview.mjs"
   },
   "dependencies": {
     "@capacitor/android": "^8.7.1",

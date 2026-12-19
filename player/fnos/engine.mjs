@@ -1,0 +1,180 @@
+import { createHash, randomUUID } from 'node:crypto';
+import { existsSync, readFileSync, renameSync, writeFileSync } from 'node:fs';
+import { readdir, realpath } from 'node:fs/promises';
+import { basename, extname, join, relative } from 'node:path';
+import { collectDue, draftToSchedule, localDateKey, nextOccurrence, REPEAT_OPTIONS, validateDraft } from '../src/schedule.ts';
+import * as bluetooth from './audio.mjs';
+
+export async function scan(roots, demo) {
+  const files = new Map([['demo-tide', { id: 'demo-tide', title: '潮汐', folder: '听屿内置', path: demo }]]);
+  const warnings = [];
+  const visited = new Set();
+  async function visit(dir, root) {
+    if (visited.has(dir) || files.size > 5000) return;
+    visited.add(dir);
+    try {
+      const entries = await readdir(dir, { withFileTypes: true });
+      entries.sort((a,b) => a.name.localeCompare(b.name, 'zh-CN', { numeric: true }));
+      for (const entry of entries) {
+        if (files.size > 5000) break;
+        if (entry.name.startsWith('.') || entry.name.startsWith('@') || entry.isSymbolicLink()) continue;
+        const path = join(dir, entry.name);
+        if (entry.isDirectory()) await visit(path, root);
+        else if (entry.isFile() && /\.(mp3|m4a|flac|wav|ogg|opus|aac|mp4|mkv|webm|wma)$/i.test(entry.name)) {
+          const id = createHash('sha256').update(path).digest('hex');
+          files.set(id, { id, title: basename(path, extname(path)), folder: join(basename(root), relative(root, dir)), path });
+        }
+      }
+    } catch { warnings.push('无法读取目录 ' + basename(dir) + '，请检查授权。'); }
+  }
+  for (const path of roots) {
+    const root = await realpath(path).catch(() => null);
+    if (!root || root === '/') warnings.push('音乐目录不可用，请检查应用共享和授权。');
+    else await visit(root, root);
+  }
+  if (files.size > 5000) warnings.push('仅加载前 5000 个媒体文件，请缩小授权目录。');
+  return { files, warnings: warnings.slice(0, 4) };
+}
+
+export function plan(input, files, previous, now) {
+  const { hour, minute, repeat, date, weekdays, durationMinutes, ids, action } = input;
+  if (!['play', 'stop'].includes(action) || !REPEAT_OPTIONS.some(o => o.value === repeat) ||
+      !Array.isArray(weekdays) || weekdays.length > 7 || weekdays.some(d => !Number.isInteger(d) || d < 0 || d > 6) ||
+      (repeat === 'once' && typeof date !== 'string')) throw new Error('请检查时间和重复周期。');
+  if (action === 'play' && (!Array.isArray(ids) || !ids.length || ids.length > 500 ||
+      ids.some(id => !files.has(id)) || new Set(ids).size !== ids.length)) throw new Error('请选择 1 至 500 首有效曲目。');
+  const draft = { hour, minute, repeat, date, weekdays, durationMinutes,
+    action: action === 'play' ? 'play-playlist' : 'pause', playlistId: 'selection' };
+  const errors = validateDraft(draft, now);
+  if (errors.length) throw new Error(errors[0]);
+  const base = { id: previous?.id ?? randomUUID(), createdAt: previous?.createdAt ?? now, updatedAt: now, enabled: true };
+  const schedule = draftToSchedule(draft, base);
+  return { ...schedule, ids: action === 'play' ? [...ids] : [] };
+}
+
+export class Engine {
+  constructor(path, audio = bluetooth) {
+    this.path = path;
+    this.audio = audio;
+    this.files = new Map();
+    this.playback = { state: 'idle' };
+    this.data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) :
+      { version: 1, speaker: null, volume: 20, schedules: [], fired: {}, events: [] };
+    if (this.data.version !== 1 || !Array.isArray(this.data.schedules)) throw new Error('无法识别听屿配置，未改写。');
+  }
+
+  save(update) {
+    const next = { ...this.data, ...update };
+    writeFileSync(this.path + '.tmp', JSON.stringify(next), { mode: 0o600, flush: true });
+    renameSync(this.path + '.tmp', this.path);
+    this.data = next;
+  }
+
+  log(message) {
+    const events = [{ time: Date.now(), message }, ...this.data.events.slice(0, 19)];
+    try { this.save({ events }); } catch (error) { console.error(error); }
+  }
+
+  status(now = Date.now()) {
+    const { speaker, volume, schedules, events } = this.data;
+    return { now, date: localDateKey(now), zone: Intl.DateTimeFormat().resolvedOptions().timeZone,
+      speaker, volume, playback: this.playback, events,
+      schedules: schedules.map(item => ({
+        ...item, next: nextOccurrence(item, now), missing: item.ids.some(id => !this.files.has(id)),
+      })) };
+  }
+
+  edit(input, now = Date.now()) {
+    const { schedules, fired } = this.data;
+    const old = schedules.find(s => s.id === input.id);
+    if (!old && (input.id || input.op !== 'save')) throw new Error('计划已不存在，请刷新。');
+    if (input.op === 'delete') {
+      const remaining = { ...fired };
+      delete remaining[old.id];
+      this.save({ schedules: schedules.filter(s => s !== old), fired: remaining });
+      return;
+    }
+    let updated;
+    if (input.op === 'toggle') {
+      updated = { ...old, enabled: !old.enabled, updatedAt: now };
+      if (updated.enabled && !nextOccurrence(updated, now)) throw new Error('单次计划已过期，请编辑时间。');
+    } else if (input.op === 'save') {
+      if (!old && schedules.length >= 100) throw new Error('最多设置 100 个计划。');
+      updated = plan(input, this.files, old, now);
+    } else throw new Error('未知操作。');
+    this.save({ schedules: old ? schedules.map(s => s === old ? updated : s) : [...schedules, updated] });
+  }
+
+  stop() {
+    this.current?.abort();
+    this.current = undefined;
+    this.playback = { state: 'idle' };
+  }
+
+  start(ids, minutes = null, sample = false) {
+    const { speaker, volume } = this.data;
+    if (!speaker) throw new Error('请先在蓝牙输出中选择音箱。');
+    const tracks = ids.map(id => this.files.get(id));
+    if (!tracks.length || tracks.some(t => !t)) throw new Error('曲目已失效，请刷新曲库后重新选择。');
+    this.stop();
+    const controller = this.current = new AbortController();
+    const { signal } = controller;
+    this.playback = { state: 'connecting', title: tracks[0].title, speaker: speaker.name };
+    const perform = async () => {
+      let timer;
+      try {
+        await this.audio.connect(speaker.address, signal);
+        signal.throwIfAborted();
+        const deadline = minutes ? Date.now() + minutes * 60000 : null;
+        if (minutes) timer = setTimeout(() => {
+          if (this.current === controller) {
+            this.stop();
+            this.log('播放时长已到，已停止');
+          }
+        }, minutes * 60000);
+        this.log((sample ? '试听 · ' : '开始播放 · ') + tracks[0].title);
+        do {
+          const since = Date.now();
+          for (const track of tracks) {
+            signal.throwIfAborted();
+            this.playback = { ...this.playback, state: 'playing', title: track.title, deadline };
+            await this.audio.play(track, speaker.address, sample ? Math.min(15, volume) : volume, signal, sample ? 5 : null);
+          }
+          if (minutes && Date.now() - since < 250) throw new Error('音频过短，已停止循环。');
+        } while (minutes && Date.now() < deadline && !signal.aborted);
+        if (!signal.aborted) {
+          this.stop();
+          this.log(sample ? '试听结束' : '播放完毕');
+        }
+      } catch (error) {
+        if (!signal.aborted) {
+          this.playback = { state: 'error', message: error.message };
+          this.log(error.message);
+        }
+      } finally { clearTimeout(timer); }
+    };
+    return perform();
+  }
+
+  tick(now = Date.now()) {
+    const { schedules, fired } = this.data;
+    const { due, missed } = collectDue(schedules, fired, now);
+    if (!due.length && !missed.length) return;
+    const consumed = new Map([...due, ...missed].map(({ schedule, key }) => [schedule.id, key]));
+    // Persist consumption before touching the speaker, including across process restarts.
+    this.save({
+      fired: { ...fired, ...Object.fromEntries(consumed) },
+      schedules: schedules.map(s => s.repeat === 'once' && consumed.has(s.id) ? { ...s, enabled: false } : s),
+    });
+    if (missed.length) this.log('错过超过 60 秒，已跳过 ' + missed.length + ' 个计划');
+    const last = due.sort((a,b) => a.at - b.at).at(-1);
+    if (!last) return;
+    const s = last.schedule;
+    if (s.action === 'pause') {
+      this.stop();
+      this.log('执行定时停止');
+    } else {
+      try { void this.start(s.ids, s.durationMinutes); } catch (e) { this.log('计划未播放 · ' + e.message); }
+    }
+  }
+}

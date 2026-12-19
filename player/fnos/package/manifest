@@ -1,0 +1,13 @@
+appname=tingyu
+version=0.1.0
+display_name=听屿
+desc=按 NAS 时间自动播放音乐到已配对的蓝牙音箱。请先检查蓝牙适配器、BlueZ、BlueALSA 和 FFmpeg。仅限管理员控制。
+platform=x86
+source=thirdparty
+maintainer=laomin88
+distributor=laomin88
+desktop_uidir=ui
+desktop_applaunchname=tingyu.Application
+install_dep_apps=nodejs_v24
+os_min_version=1.1.3100
+ctl_stop=true

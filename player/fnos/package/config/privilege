@@ -1,0 +1,6 @@
+{
+  "defaults": { "run-as": "package" },
+  "username": "tingyu",
+  "groupname": "tingyu",
+  "join-groups": ["audio"]
+}

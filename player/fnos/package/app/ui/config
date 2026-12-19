@@ -1,0 +1,15 @@
+{
+  ".url": {
+    "tingyu.Application": {
+      "title": "听屿",
+      "icon": "images/icon_{0}.png",
+      "type": "iframe",
+      "protocol": "",
+      "gatewayPrefix": "/app/tingyu",
+      "gatewaySocket": "app.sock",
+      "url": "/app/tingyu",
+      "allUsers": false,
+      "control": { "accessPerm": "readonly" }
+    }
+  }
+}

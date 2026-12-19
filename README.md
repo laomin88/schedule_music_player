@@ -9,6 +9,10 @@
 - 百度网盘入口在「媒体库 → 百度网盘」，提供「按需缓存」与「导入同步文件夹」两种方式，原来的 OAuth 授权入口保留为可选。
 - 默认 `npm run dev`（Vite，端口 5173）与静态构建产物不依赖任何后端 API，原有本地 / 直链功能照常使用。
 
+## 飞牛 NAS 版
+
+[听屿 fnOS 版](player/fnos/README.md) 在 NAS 后台按计划向已配对的蓝牙音箱播放音乐。通过飞牛桌面管理曲目、播放时间和输出设备。支持 x86_64，需要 Node.js v24、蓝牙适配器、BlueZ、BlueALSA 和带 ALSA 输出的 FFmpeg。
+
 ## 开发与调试
 
 Android 调试默认使用 apksim，操作步骤见 [移动端开发说明](player/README.md#android)。

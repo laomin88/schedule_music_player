@@ -1,0 +1,52 @@
+#!/bin/bash
+set -eu
+umask 077
+: "${TRIM_APPDEST:?}" "${TRIM_PKGVAR:?}"
+export PATH=/var/apps/nodejs_v24/target/bin:/usr/local/bin:/usr/bin:/bin
+pidfile="$TRIM_PKGVAR/tingyu.pid"
+socket="$TRIM_APPDEST/app.sock"
+server="$TRIM_APPDEST/fnos/server.mjs"
+log="$TRIM_PKGVAR/tingyu.log"
+
+running() {
+    [[ -r "$pidfile" ]] || return 1
+    pid=$(cat "$pidfile")
+    [[ "$pid" =~ ^[1-9][0-9]*$ ]] && kill -0 "$pid" 2>/dev/null &&
+        grep -Fqxz -- "$server" "/proc/$pid/cmdline" 2>/dev/null
+}
+failed() {
+    echo "$1" > "${TRIM_TEMP_LOGFILE:-/dev/stderr}"
+    exit 1
+}
+stop() {
+    if running; then
+        kill -TERM "$pid" || true
+        for ((i=0; i<50; i++)); do
+            running || break
+            sleep 0.1
+        done
+        if running; then failed "听屿仍在停止，请稍后重试。"; fi
+    fi
+    rm -f "$pidfile" "$socket"
+}
+case "${1:-}" in
+    start)
+        if running; then exit 0; fi
+        command -v node >/dev/null || failed "请先安装 Node.js v24。"
+        rm -f "$socket"
+        if [[ -f "$log" && $(wc -c < "$log") -gt 1048576 ]]; then
+            mv -f "$log" "$log.old"
+        fi
+        nohup node "$server" </dev/null >>"$log" 2>&1 &
+        echo "$!" > "$pidfile"
+        for ((i=0; i<100; i++)); do
+            if [[ -S "$socket" ]] && running; then exit 0; fi
+            sleep 0.1
+        done
+        stop
+        failed "听屿启动失败，请检查 Node.js v24 和 $log。"
+        ;;
+    status) running && [[ -S "$socket" ]] || exit 3 ;;
+    stop) stop ;;
+    *) exit 1 ;;
+esac
