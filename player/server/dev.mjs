@@ -13,6 +13,9 @@
  * 凭证只从 player/.env 或 shell 环境变量读取（shell 优先，loadEnvFile 不覆盖
  * 已有变量），仅存在于 Node 服务进程内，绝不注入前端；日志不输出任何请求 URL、
  * query（回调带 code/state）或凭证值。
+ *
+ * 这些凭证只是可选的开发者 OAuth，按需缓存与导入同步文件夹都不需要配置。
+ * 只有 OAuth 会话随本进程结束，bdpan CLI 授权由 CLI 保存在本机。
  */
 
 import http from "node:http";
@@ -32,6 +35,13 @@ const WEB_HOST = "127.0.0.1";
 const WEB_PORT = 5181;
 const WEB_ORIGIN = `http://${WEB_HOST}:${WEB_PORT}`;
 const ALLOWED_WEB_HOST = `${WEB_HOST}:${WEB_PORT}`;
+// 本地私有数据（缓存/profile）只能经 Node API 读取，绝不允许 Vite /@fs/ 静态直出。
+const BAIDU_LOCAL_ROOT = path.resolve(PLAYER_ROOT, "..", ".baidu-local");
+
+function isInsideLocalRoot(target) {
+  const resolved = path.resolve(target);
+  return resolved === BAIDU_LOCAL_ROOT || resolved.startsWith(`${BAIDU_LOCAL_ROOT}${path.sep}`);
+}
 
 function log(message) {
   console.log(`[dev:baidu] ${message}`);
@@ -60,6 +70,19 @@ function baiduHostGuardPlugin() {
     configureServer(server) {
       server.middlewares.use((req, res, next) => {
         const pathname = (req.url || "").split("?")[0];
+        if (pathname.startsWith("/@fs/")) {
+          let target = "";
+          try {
+            target = decodeURIComponent(pathname.slice("/@fs/".length));
+          } catch {
+            target = "";
+          }
+          if (target && isInsideLocalRoot(target)) {
+            res.writeHead(403, { "content-type": "application/json; charset=utf-8" });
+            res.end(JSON.stringify({ error: "禁止访问：缓存目录不对外提供静态文件。" }));
+            return;
+          }
+        }
         if (pathname !== "/api/baidu" && !pathname.startsWith("/api/baidu/")) {
           next();
           return;
@@ -82,7 +105,8 @@ function baiduHostGuardPlugin() {
 }
 
 function startApiServer() {
-  // createBaiduHandler 在创建时读取 BAIDU_APP_KEY / BAIDU_SECRET_KEY。
+  // createBaiduHandler 在创建时读取 BAIDU_APP_KEY / BAIDU_SECRET_KEY，仅影响可选的 OAuth；
+  // 按需缓存与导入同步文件夹不依赖这两个变量。
   const handler = createBaiduHandler();
   const server = http.createServer((req, res) => {
     Promise.resolve(handler(req, res)).catch(() => {
@@ -124,9 +148,9 @@ async function main() {
   const envLoaded = loadEnv();
   const hasCredentials = Boolean(process.env.BAIDU_APP_KEY && process.env.BAIDU_SECRET_KEY);
   log(
-    envLoaded
-      ? `已读取 player/.env（shell 同名变量优先）；凭证${hasCredentials ? "已配置" : "未完整配置"}`
-      : `未找到 player/.env；凭证${hasCredentials ? "由 shell 环境变量提供" : "未配置（网盘接口将提示先配置凭证）"}`,
+    `可选开发者 OAuth 凭证${hasCredentials ? "已配置" : "未配置"}，` +
+      `按需缓存与导入同步文件夹不需要它` +
+      (envLoaded ? "（已读取 player/.env，shell 同名变量优先）" : ""),
   );
 
   // 1) 百度 Node API（固定 8787）。
@@ -138,7 +162,10 @@ async function main() {
     process.exitCode = 1;
     return;
   }
-  log(`百度网盘 API 已监听 ${BAIDU_ORIGIN}（OAuth 回调固定 ${BAIDU_ORIGIN}/api/baidu/callback）`);
+  log(
+    `百度网盘 API 已监听 ${BAIDU_ORIGIN}（按需缓存与同步文件夹可用，` +
+      `OAuth 为可选入口，回调固定 ${BAIDU_ORIGIN}/api/baidu/callback）`,
+  );
 
   // 2) Vite 前端（固定 5181），沿用 vite.share.config.ts（内含基础配置与分享中间件），仅覆盖监听参数与代理。
   let vite;
@@ -152,6 +179,18 @@ async function main() {
         port: WEB_PORT,
         strictPort: true,
         cors: false,
+        fs: {
+          strict: true,
+          allow: [PLAYER_ROOT],
+          // 显式保留 Vite 默认敏感文件保护，并额外拒绝整个本地私有目录。
+          deny: [
+            "**/.env",
+            "**/.env.*",
+            "**/*.{crt,pem}",
+            "**/.git/**",
+            "**/.baidu-local/**",
+          ],
+        },
         proxy: {
           "/api/baidu": {
             target: BAIDU_ORIGIN,
@@ -190,7 +229,10 @@ async function main() {
   }
 
   log(`前端页面已监听 ${WEB_ORIGIN}（请在浏览器访问此地址；8787 仅为内部 API）`);
-  log("按 Ctrl+C 停止；网盘会话仅保存在本进程内存中，重启即失效。");
+  log(
+    "按 Ctrl+C 停止。OAuth 会话随本进程结束，重启后需重新授权；" +
+      "bdpan CLI 授权保存在本机，按需缓存重启后仍可用。",
+  );
 
   let shuttingDown = false;
   async function shutdown(signal) {

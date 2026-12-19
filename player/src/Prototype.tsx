@@ -56,7 +56,18 @@ import {
   SignOut,
   CloudCheck,
   Bluetooth,
+  CloudArrowDown,
+  DownloadSimple,
 } from "@phosphor-icons/react";
+import {
+  deleteSyncFolderFile,
+  isSyncFolderStorageAvailable,
+  isSyncMediaFile,
+  isSyncVideoFile,
+  loadSyncFolderFiles,
+  saveSyncFolderFiles,
+  type SyncFolderRecord,
+} from "./baiduOffline";
 import {
   BottomSheet,
   KeyboardInput,
@@ -178,6 +189,15 @@ interface Track {
   baiduFsId?: string;
   baiduSessionId?: string;
   baiduPath?: string;
+  /** 按需缓存（B）：bdpan 文件 id 与该服务会话，独立于旧 OAuth 会话。 */
+  bdpanId?: string;
+  bdpanSessionId?: string;
+  bdpanPath?: string;
+  /** 导入同步文件夹（C）：相对路径，同时作为 IndexedDB 副本的键。 */
+  syncPath?: string;
+  /** 上次导入的时间与大小，用于判断再次选择时内容是否变化。 */
+  syncModified?: number;
+  syncSize?: number;
 }
 
 /** Session-only members are shown with a “仅本次” tag in the picker. */
@@ -281,6 +301,94 @@ function baiduErrorMessage(err: unknown): string {
     return "网络异常，无法连接网盘服务（127.0.0.1:8787），请检查服务后重试。";
   }
   return "网络异常，请稍后重试。";
+}
+
+/* --------------------------- bdpan (个人按需缓存) -------------------------- */
+
+const BDPAN_API_PREFIX = "/api/baidu/bdpan";
+/** The only netdisk directory this personal flow is allowed to browse. */
+const BDPAN_ROOT = "/apps/bdpan";
+
+interface BdpanStatus {
+  available: boolean;
+  connected: boolean;
+  sessionId?: string;
+  error?: string;
+}
+
+interface BdpanEntry {
+  id: string;
+  path: string;
+  name: string;
+  isDir: boolean;
+  video: boolean;
+  size: number;
+  cached?: boolean;
+}
+
+interface BdpanListResult {
+  items: BdpanEntry[];
+  nextStart: null;
+  error?: string;
+}
+
+type BdpanPhase = "probing" | "ready" | "unavailable" | "disconnected" | "error";
+
+async function bdpanRequest<T>(path: string, init?: RequestInit): Promise<T> {
+  const res = await fetch(BDPAN_API_PREFIX + path, init);
+  const data = (await res.json().catch(() => null)) as (T & { error?: string }) | null;
+  if (!res.ok) {
+    const err = new Error(data?.error || `请求失败（${res.status}）`) as Error & { status?: number };
+    err.status = res.status;
+    throw err;
+  }
+  if (!data || typeof data !== "object") {
+    const err = new Error("本机百度网盘服务不可用") as Error & { unavailable?: boolean };
+    err.unavailable = true;
+    throw err;
+  }
+  return data as T;
+}
+
+function bdpanErrorMessage(err: unknown): { message: string; unavailable: boolean } {
+  if (err instanceof Error) {
+    const e = err as Error & { status?: number; unavailable?: boolean };
+    if (e.unavailable) {
+      return {
+        message: "无法连接本机百度网盘服务，请确认已安装官方 bdpan 3.9 或更高版本并保持本机服务运行。",
+        unavailable: true,
+      };
+    }
+    if (e.status === 401) {
+      return { message: "百度网盘登录已失效，请重新登录后再试。", unavailable: false };
+    }
+    if (typeof e.status === "number") {
+      return { message: e.message || `网盘请求失败（${e.status}）`, unavailable: false };
+    }
+    return {
+      message: "网络异常，无法连接本机百度网盘服务（127.0.0.1:8787）。",
+      unavailable: true,
+    };
+  }
+  return { message: "网络异常，请稍后重试。", unavailable: false };
+}
+
+function bdpanTrackKey(sessionId: string, id: string): string {
+  return `bdpan:${sessionId}:${id}`;
+}
+
+function bdpanParentDir(path: string): string {
+  const clean = path.replace(/\/+$/, "");
+  if (!clean || clean === BDPAN_ROOT) return BDPAN_ROOT;
+  const idx = clean.lastIndexOf("/");
+  const parent = idx <= 0 ? BDPAN_ROOT : clean.slice(0, idx);
+  return parent.startsWith(BDPAN_ROOT) ? parent : BDPAN_ROOT;
+}
+
+/** Display artist for an imported file: its subfolder name, else 离线音乐. */
+function syncFolderArtist(path: string): string {
+  const parts = path.split("/").filter(Boolean);
+  return parts.length >= 3 ? parts[parts.length - 2] : "离线音乐";
 }
 
 interface ToastData {
@@ -573,7 +681,19 @@ function shareTrack(item: Item): Track {
   };
 }
 
-function SourceBadge({ kind, demo }: { kind: SourceKind; demo?: boolean }) {
+function SourceBadge({ kind, demo, label }: { kind: SourceKind; demo?: boolean; label?: string }) {
+  if (label === "网盘缓存")
+    return (
+      <span className="ty-badge ty-badge-baidu">
+        <Cloud size={11} weight="fill" /> 网盘缓存
+      </span>
+    );
+  if (label === "同步文件夹")
+    return (
+      <span className="ty-badge ty-badge-local">
+        <FolderOpen size={11} weight="fill" /> 同步文件夹
+      </span>
+    );
   if (kind === "douyin" || kind === "xiaohongshu" || kind === "file")
     return <span className="ty-badge ty-badge-http"><HardDrive size={11} /> {shareLabels[kind]}</span>;
   if (kind === "local")
@@ -799,6 +919,39 @@ export default function Prototype() {
     title: string;
     note?: string;
   } | null>(null);
+
+  // ---- B: personal on-demand cache (/api/baidu/bdpan) ----
+  // Status is probed only after the user clicks 按需缓存, never on panel open.
+  const [bdpanOpen, setBdpanOpen] = useState(false);
+  const [bdpanPhase, setBdpanPhase] = useState<BdpanPhase>("probing");
+  const [bdpanMessage, setBdpanMessage] = useState("");
+  const [bdpanSessionId, setBdpanSessionId] = useState<string | undefined>(undefined);
+  const [bdpanPath, setBdpanPath] = useState(BDPAN_ROOT);
+  const [bdpanEntries, setBdpanEntries] = useState<BdpanEntry[]>([]);
+  const [bdpanDirLoading, setBdpanDirLoading] = useState(false);
+  const [bdpanDirError, setBdpanDirError] = useState("");
+  const [bdpanBusyId, setBdpanBusyId] = useState<string | null>(null);
+  const [bdpanCacheError, setBdpanCacheError] = useState("");
+  const [bdpanFailedId, setBdpanFailedId] = useState<string | null>(null);
+  const bdpanSessionRef = useRef<string | null>(null);
+  const bdpanSeqRef = useRef(0);
+  // Invalidates an in-flight cache POST when the user leaves the panel, goes
+  // back, navigates directories or switches account, so a late response cannot
+  // hijack playback.
+  const bdpanCacheTokenRef = useRef(0);
+  const bdpanUiRef = useRef({ sheet, addTab, open: bdpanOpen });
+  bdpanUiRef.current = { sheet, addTab, open: bdpanOpen };
+
+  // ---- C: imported sync folder (browser-persisted copies) ----
+  const syncInputRef = useRef<HTMLInputElement | null>(null);
+  // Paths the user removed this session: a late IndexedDB restore must not
+  // bring them back.
+  const removedSyncPathsRef = useRef<Set<string>>(new Set());
+  const [syncDirSupported] = useState(
+    () => typeof document !== "undefined" && "webkitdirectory" in HTMLInputElement.prototype,
+  );
+  const [syncStorageAvailable, setSyncStorageAvailable] = useState<boolean | null>(null);
+  const [syncImportBusy, setSyncImportBusy] = useState(false);
 
   const [audioOutputs, setAudioOutputs] = useState<MediaDeviceInfo[]>([]);
   const [outputId, setOutputId] = useState<string>("");
@@ -1127,6 +1280,24 @@ export default function Prototype() {
     if (baiduPanelActive && keyboard.visible) keyboard.hide();
   }, [baiduPanelActive, keyboard]);
 
+  // Leaving the netdisk page always returns the personal panel to its entry
+  // list; the next 按需缓存 click probes the service again.
+  useEffect(() => {
+    if (baiduPanelActive) return;
+    setBdpanOpen(false);
+    setBdpanDirError("");
+    setBdpanCacheError("");
+    setBdpanFailedId(null);
+  }, [baiduPanelActive]);
+
+  // Closing the sheet, returning to the entries or leaving the B sub-panel
+  // makes any pending cache response obsolete.
+  useEffect(() => {
+    if (sheet === "add" && addTab === "baidu" && bdpanOpen) return;
+    bdpanCacheTokenRef.current += 1;
+    setBdpanBusyId(null);
+  }, [sheet, addTab, bdpanOpen]);
+
   // Poll while the login popup is open, and re-check when the original window
   // regains focus (user returns from the consent page). A busy flag prevents
   // overlapping polls; success / status.error / timeout / cancel / unmount all
@@ -1368,6 +1539,22 @@ export default function Prototype() {
   const baiduConfigured = baiduStatus?.configured ?? false;
   const baiduRoots = baiduStatus?.roots ?? [];
   const baiduConnected = Boolean(baiduStatus?.connected && baiduStatus.sessionId);
+  // Expand only when the old OAuth panel has something to show: configured,
+  // already connected, or an OAuth error. Unconfigured / no-API / not-yet-
+  // probed stays collapsed so the personal entries stay first.
+  const showOAuthDirect =
+    baiduConnected ||
+    baiduConfigured ||
+    Boolean(baiduStatus?.error) ||
+    Boolean(baiduAuthMessage);
+  const bdpanAtRoot = bdpanPath === BDPAN_ROOT;
+  const bdpanBusyEntry = bdpanBusyId
+    ? bdpanEntries.find((entry) => entry.id === bdpanBusyId) ?? null
+    : null;
+  const bdpanFailedEntry = bdpanFailedId
+    ? bdpanEntries.find((entry) => entry.id === bdpanFailedId) ?? null
+    : null;
+  const bdpanLoginExpired = /失效|过期/.test(bdpanMessage);
 
   /* ------------------------------ media wiring ----------------------------- */
 
@@ -2748,6 +2935,445 @@ export default function Prototype() {
     addTracks(accepted);
   };
 
+  /* ---------------------- B: personal on-demand cache ---------------------- */
+
+  /**
+   * Drop every track that belongs to a bdpan session (never old-OAuth baidu
+   * tracks, never sync-folder copies). Used on disconnect / account rotation /
+   * an expired bdpan session, so stale cached items cannot linger.
+   */
+  const removeBdpanTracks = useCallback(() => {
+    const stale = tracksRefForError.current.filter((t) => Boolean(t.bdpanSessionId));
+    bdpanSessionRef.current = null;
+    setBdpanSessionId(undefined);
+    bdpanSeqRef.current += 1;
+    bdpanCacheTokenRef.current += 1;
+    setBdpanBusyId(null);
+    if (stale.length === 0) return;
+    const ids = new Set(stale.map((t) => t.id));
+    setFavorites((prev) => {
+      if (![...ids].some((id) => prev.has(id))) return prev;
+      const next = new Set(prev);
+      ids.forEach((id) => next.delete(id));
+      return next;
+    });
+    setTracks((prev) => (prev.some((t) => t.bdpanSessionId) ? prev.filter((t) => !t.bdpanSessionId) : prev));
+    if (ids.has(currentIdRef.current)) {
+      // Only the invalidated current run loses its scope, limit and pending
+      // intent. The independent sleep timer, stored schedules, playlists and
+      // every track from another source stay intact.
+      pendingPlayRef.current = null;
+      playIntentRef.current = false;
+      if (playLimitRef.current) setPlayLimit(null);
+      // Clearing the snapshot also drops the playlist scope; never reset the
+      // active playlist directly, or the queue and playlist UI drift apart.
+      applyQueue(null);
+      const fallback =
+        tracksRefForError.current.find((t) => t.kind === "demo") ??
+        tracksRefForError.current.find((t) => !ids.has(t.id)) ??
+        null;
+      setCurrentId(fallback ? fallback.id : "");
+    }
+  }, [applyQueue, setPlayLimit]);
+
+  const loadBdpanDir = useCallback(
+    async (dir: string) => {
+      const seq = ++bdpanSeqRef.current;
+      bdpanCacheTokenRef.current += 1;
+      setBdpanBusyId(null);
+      setBdpanCacheError("");
+      setBdpanFailedId(null);
+      setBdpanPath(dir);
+      // Never keep the previous directory's rows visible under the new path.
+      setBdpanEntries([]);
+      setBdpanDirLoading(true);
+      setBdpanDirError("");
+      try {
+        const result = await bdpanRequest<BdpanListResult>(`/list?dir=${encodeURIComponent(dir)}`);
+        if (seq !== bdpanSeqRef.current) return;
+        if (result.error) throw new Error(result.error);
+        setBdpanEntries(Array.isArray(result.items) ? result.items : []);
+      } catch (err) {
+        if (seq !== bdpanSeqRef.current) return;
+        const status = err instanceof Error ? (err as Error & { status?: number }).status : undefined;
+        const info = bdpanErrorMessage(err);
+        if (status === 401) {
+          removeBdpanTracks();
+          setBdpanPhase("disconnected");
+          setBdpanMessage("百度网盘登录已失效，请重新登录后再检测。");
+          setBdpanEntries([]);
+        } else {
+          setBdpanDirError(info.message);
+        }
+      } finally {
+        if (seq === bdpanSeqRef.current) setBdpanDirLoading(false);
+      }
+    },
+    [removeBdpanTracks],
+  );
+
+  const probeBdpan = useCallback(async () => {
+    bdpanCacheTokenRef.current += 1;
+    setBdpanBusyId(null);
+    setBdpanPhase("probing");
+    setBdpanMessage("");
+    setBdpanCacheError("");
+    setBdpanFailedId(null);
+    setBdpanDirError("");
+    try {
+      const status = await bdpanRequest<BdpanStatus>("/status");
+      if (!status.available) {
+        if (bdpanSessionRef.current) removeBdpanTracks();
+        setBdpanEntries([]);
+        setBdpanPhase("unavailable");
+        setBdpanMessage(
+          status.error || "未检测到百度网盘服务。",
+        );
+        return;
+      }
+      if (!status.connected || !status.sessionId) {
+        if (bdpanSessionRef.current) removeBdpanTracks();
+        setBdpanSessionId(undefined);
+        setBdpanEntries([]);
+        setBdpanPhase("disconnected");
+        setBdpanMessage(status.error || "百度网盘尚未登录。");
+        return;
+      }
+      const previous = bdpanSessionRef.current;
+      if (previous && previous !== status.sessionId) removeBdpanTracks();
+      bdpanSessionRef.current = status.sessionId;
+      setBdpanSessionId(status.sessionId);
+      setBdpanPhase("ready");
+      setBdpanEntries([]);
+      await loadBdpanDir(BDPAN_ROOT);
+    } catch (err) {
+      const info = bdpanErrorMessage(err);
+      if (info.unavailable) {
+        if (bdpanSessionRef.current) removeBdpanTracks();
+        setBdpanEntries([]);
+        setBdpanPhase("unavailable");
+      } else {
+        setBdpanPhase("error");
+      }
+      setBdpanMessage(info.message);
+    }
+  }, [loadBdpanDir, removeBdpanTracks]);
+
+  const openBdpanPanel = useCallback(() => {
+    keyboard.hide();
+    setBdpanOpen(true);
+    void probeBdpan();
+  }, [keyboard, probeBdpan]);
+
+  const cacheBdpanEntry = useCallback(
+    async (entry: BdpanEntry) => {
+      if (bdpanBusyId) return;
+      const sessionId = bdpanSessionRef.current;
+      if (!sessionId) {
+        setBdpanPhase("disconnected");
+        setBdpanMessage("登录已失效，请重新登录后再检测。");
+        return;
+      }
+      const id = bdpanTrackKey(sessionId, entry.id);
+      const existing = tracksRefForError.current.find((t) => t.id === id);
+
+      // A queued item is reused only while the service still has its cache.
+      // cached:false means the server copy was evicted or updated, so fall
+      // through and POST again to refresh the media URL.
+      if (existing && entry.cached !== false) {
+        setSheet(null);
+        playTrack(id, true);
+        return;
+      }
+
+      const token = ++bdpanCacheTokenRef.current;
+      setBdpanBusyId(entry.id);
+      setBdpanCacheError("");
+      setBdpanFailedId(null);
+      try {
+        const result = await bdpanRequest<{ url: string; error?: string }>("/cache", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ sessionId, id: entry.id }),
+        });
+        // Closing the panel, going back, navigating or switching account
+        // invalidates this response before it can touch playback.
+        if (token !== bdpanCacheTokenRef.current) return;
+        const ui = bdpanUiRef.current;
+        if (ui.sheet !== "add" || ui.addTab !== "baidu" || !ui.open) return;
+        if (bdpanSessionRef.current !== sessionId) return;
+        if (result.error) throw new Error(result.error);
+        if (!result?.url) throw new Error("网盘返回的播放地址为空，请重试。");
+        const track: Track = {
+          id,
+          title: entry.name.replace(/\.[^.]+$/, "") || entry.name,
+          artist: "百度网盘",
+          sourceLabel: "网盘缓存",
+          kind: "local",
+          src: result.url,
+          duration: 0,
+          peaks: makePeaks(hashStringSeed(entry.id)),
+          video: entry.video,
+          sizeLabel: entry.size ? formatSize(entry.size) : undefined,
+          bdpanId: entry.id,
+          bdpanSessionId: sessionId,
+          bdpanPath: entry.path,
+        };
+        setTracks((prev) => {
+          const idx = prev.findIndex((t) => t.id === id);
+          if (idx < 0) return [...prev, track];
+          const next = [...prev];
+          next[idx] = {
+            ...next[idx],
+            src: result.url,
+            video: entry.video,
+            sizeLabel: entry.size ? formatSize(entry.size) : next[idx].sizeLabel,
+            bdpanPath: entry.path,
+          };
+          return next;
+        });
+        setFilter("all");
+        setMode("listen");
+        setSheet(null);
+
+        if (existing && currentIdRef.current === id) {
+          // Same queue id: the media element still holds the stale URL, so
+          // swap it directly and keep the current position.
+          const el = audioRef.current;
+          if (el) {
+            const at = el.currentTime;
+            const nextSrc = result.url;
+            playIntentRef.current = true;
+            el.src = nextSrc;
+            el.load();
+            el.addEventListener(
+              "loadedmetadata",
+              () => {
+                // A late event from a replaced track/URL must not write this
+                // old position into whatever is playing now.
+                if (currentIdRef.current !== id || (el.src !== nextSrc && el.currentSrc !== nextSrc)) return;
+                try {
+                  el.currentTime = at;
+                } catch {
+                  /* seek after metadata is best-effort */
+                }
+              },
+              { once: true },
+            );
+          }
+        } else {
+          playTrack(id, true);
+        }
+      } catch (err) {
+        if (token !== bdpanCacheTokenRef.current) return;
+        const status = err instanceof Error ? (err as Error & { status?: number }).status : undefined;
+        const info = bdpanErrorMessage(err);
+        if (status === 401) {
+          removeBdpanTracks();
+          setBdpanPhase("disconnected");
+          setBdpanMessage("百度网盘登录已失效，请重新登录后再检测。");
+        } else if (info.unavailable) {
+          setBdpanCacheError("下载缓存失败：本机百度网盘服务不可用，请检查后重试。");
+        } else {
+          setBdpanCacheError(info.message);
+        }
+        setBdpanFailedId(entry.id);
+      } finally {
+        if (token === bdpanCacheTokenRef.current) setBdpanBusyId(null);
+      }
+    },
+    [bdpanBusyId, playTrack, removeBdpanTracks],
+  );
+
+  /* ---------------------- C: imported sync folder ------------------------- */
+
+  const handleSyncFiles = useCallback(
+    async (picked: FileList | File[] | null) => {
+      if (!picked || picked.length === 0) return;
+      const byPath = new Map<string, File>();
+      for (const file of Array.from(picked)) {
+        if (!isSyncMediaFile(file.name, file.type)) continue;
+        const path = (file.webkitRelativePath || file.name).replace(/\\/g, "/");
+        if (!path) continue;
+        removedSyncPathsRef.current.delete(path);
+        byPath.set(path, file);
+      }
+      if (byPath.size === 0) {
+        showToast("未识别到音视频文件", "请选择包含 MP3、M4A、WAV、MP4 等格式的文件夹。");
+        return;
+      }
+      setSyncImportBusy(true);
+      try {
+        let savedCopies: Map<string, Blob> | null = null;
+        try {
+          savedCopies = await saveSyncFolderFiles(
+            Array.from(byPath, ([path, file]) => ({ path, file })),
+          );
+        } catch {
+          savedCopies = null;
+        }
+        const persisted = savedCopies !== null;
+        setSyncStorageAvailable(persisted);
+
+        const previousIds = new Set(tracksRefForError.current.map((t) => t.id));
+        const replacement = new Map<string, Track>();
+        const added: Track[] = [];
+        byPath.forEach((file, path) => {
+          const id = `sync:${path}`;
+          const old = tracksRefForError.current.find((t) => t.id === id);
+          // Re-selecting an unchanged folder must not touch current playback.
+          if (old && old.syncSize === file.size && old.syncModified === file.lastModified) return;
+          if (old?.blobUrl) {
+            URL.revokeObjectURL(old.blobUrl);
+            objectUrlsRef.current.delete(old.blobUrl);
+          }
+          const blobUrl = URL.createObjectURL(savedCopies?.get(path) ?? file);
+          objectUrlsRef.current.add(blobUrl);
+          const baseName = file.name.replace(/\.[^.]+$/, "");
+          const track: Track = {
+            id,
+            title: baseName || "同步文件夹音频",
+            artist: syncFolderArtist(path),
+            sourceLabel: "同步文件夹",
+            kind: "local",
+            src: blobUrl,
+            duration: old?.duration ?? 0,
+            peaks: old?.peaks ?? makePeaks(hashStringSeed(path)),
+            video: isSyncVideoFile(file.name, file.type),
+            blobUrl,
+            sizeLabel: formatSize(file.size),
+            syncPath: path,
+            syncModified: file.lastModified,
+            syncSize: file.size,
+          };
+          replacement.set(id, track);
+          if (!previousIds.has(id)) added.push(track);
+        });
+
+        setTracks((prev) => {
+          const map = new Map(prev.map((t) => [t.id, t]));
+          replacement.forEach((track, id) => map.set(id, track));
+          return Array.from(map.values());
+        });
+        setFilter("all");
+        setMode("listen");
+
+        if (added.length > 0) {
+          setSheet(null);
+          playTrack(added[0].id, true);
+          showToast(
+            `已导入 ${added.length} 首`,
+            persisted ? "副本已保存在本机，下次打开仍可用。" : "关闭页面后需重新导入。",
+          );
+        } else {
+          // Same directory again: close the sheet first so the “已更新” toast
+          // is visible, and keep the current track playing in place.
+          setSheet(null);
+          const currentReplaced = replacement.get(currentIdRef.current);
+          if (currentReplaced) {
+            const el = audioRef.current;
+            if (el) {
+              const wasPlaying = !el.paused;
+              const at = el.currentTime;
+              const replacedId = currentIdRef.current;
+              const nextSrc = currentReplaced.src;
+              playIntentRef.current = wasPlaying;
+              el.src = nextSrc;
+              el.load();
+              el.addEventListener(
+                "loadedmetadata",
+                () => {
+                  // Ignore a late event once another track or URL took over.
+                  if (
+                    currentIdRef.current !== replacedId ||
+                    (el.src !== nextSrc && el.currentSrc !== nextSrc)
+                  ) {
+                    return;
+                  }
+                  try {
+                    el.currentTime = at;
+                  } catch {
+                    /* seek after metadata is best-effort */
+                  }
+                },
+                { once: true },
+              );
+            }
+          }
+          showToast(
+            `已更新 ${byPath.size} 首`,
+            persisted ? "已按原目录更新，原文件未改动。" : "关闭页面后需重新导入。",
+          );
+        }
+      } finally {
+        setSyncImportBusy(false);
+      }
+    },
+    [playTrack, showToast],
+  );
+
+  const openSyncFolderPicker = useCallback(() => {
+    keyboard.hide();
+    const input = syncInputRef.current;
+    if (!input) {
+      showToast("暂时无法打开文件夹选择", "请关闭面板后重新进入百度网盘。");
+      return;
+    }
+    input.click();
+  }, [keyboard, showToast]);
+
+  // Restore persisted sync-folder copies once per mount. Restored tracks join
+  // the queue without touching the current track or playback state.
+  useEffect(() => {
+    let cancelled = false;
+    void (async () => {
+      const available = await isSyncFolderStorageAvailable();
+      if (cancelled) return;
+      setSyncStorageAvailable(available);
+      if (!available) return;
+      const records = await loadSyncFolderFiles();
+      if (cancelled || records.length === 0) return;
+      const known = new Set(tracksRefForError.current.map((t) => t.id));
+      const restored: Track[] = [];
+      for (const record of records as SyncFolderRecord[]) {
+        if (!record?.path || !record.blob) continue;
+        if (removedSyncPathsRef.current.has(record.path)) continue;
+        const id = `sync:${record.path}`;
+        if (known.has(id)) continue;
+        const blobUrl = URL.createObjectURL(record.blob);
+        objectUrlsRef.current.add(blobUrl);
+        const name = record.name || record.path.split("/").pop() || "同步文件夹音频";
+        restored.push({
+          id,
+          title: name.replace(/\.[^.]+$/, "") || "同步文件夹音频",
+          artist: syncFolderArtist(record.path),
+          sourceLabel: "同步文件夹",
+          kind: "local",
+          src: blobUrl,
+          duration: 0,
+          peaks: makePeaks(hashStringSeed(record.path)),
+          video: record.video ?? isSyncVideoFile(name, record.type || ""),
+          blobUrl,
+          sizeLabel: record.size ? formatSize(record.size) : undefined,
+          syncPath: record.path,
+          syncModified: record.lastModified,
+          syncSize: record.size,
+        });
+        known.add(id);
+      }
+      if (restored.length === 0) return;
+      setTracks((prev) => {
+        const existing = new Set(prev.map((t) => t.id));
+        const missing = restored.filter((t) => !existing.has(t.id));
+        return missing.length > 0 ? [...prev, ...missing] : prev;
+      });
+      showToast(`已恢复同步文件夹 ${restored.length} 首`, "来自本机保存的副本，未自动开始播放。");
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [showToast]);
+
   const validateHttpUrl = (raw: string) => {
     try {
       const u = new URL(raw.trim());
@@ -3352,6 +3978,12 @@ export default function Prototype() {
       objectUrlsRef.current.delete(removed.blobUrl);
       URL.revokeObjectURL(removed.blobUrl);
     }
+    // Removing a sync-folder track also drops its persisted copy, so it does
+    // not reappear after a refresh. The source file on disk is untouched.
+    if (removed?.syncPath) {
+      removedSyncPathsRef.current.add(removed.syncPath);
+      void deleteSyncFolderFile(removed.syncPath);
+    }
 
     // Drop only real references to this track. Empty "re-add" placeholders and
     // ids that simply were not restored stay untouched.
@@ -3738,6 +4370,25 @@ export default function Prototype() {
           }}
         />
 
+        {/* Sync-folder picker: mounted only on the netdisk page so the local
+            file input stays the single match everywhere else. */}
+        {sheet === "add" && addTab === "baidu" ? (
+          <input
+            ref={syncInputRef}
+            type="file"
+            multiple
+            hidden
+            aria-label="选择同步目录"
+            data-testid="sync-folder-input"
+            {...(syncDirSupported ? { webkitdirectory: "" } : {})}
+            onChange={(e) => {
+              const files = e.target.files ? Array.from(e.target.files) : [];
+              e.target.value = "";
+              void handleSyncFiles(files);
+            }}
+          />
+        ) : null}
+
         {/* Toast */}
         {toast ? (
           <div className={`ty-toast${toast.modeHint ? " ty-mode-hint" : ""}`} key={toast.id} role="status">
@@ -3816,7 +4467,7 @@ export default function Prototype() {
             <span className="ty-source-icon ty-source-baidu"><Cloud size={22} weight="fill" /></span>
             <span className="ty-source-name">百度网盘</span>
             <span className="ty-source-desc">
-              {isNativeApp ? "仅网页版" : baiduStatus?.connected ? "已连接 · 浏览目录" : "连接网盘账号"}
+              {isNativeApp ? "导入同步文件夹" : baiduStatus?.connected ? "已连接 · 浏览目录" : "缓存或导入"}
             </span>
           </button>
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("link"); setSheet("add"); }}>
@@ -3875,7 +4526,7 @@ export default function Prototype() {
           </MobileScroll>
         </div>
         <p className="ty-sheet-note">
-          <Info size={13} /> 分享作品会保存在本机，手动选择的本地文件刷新后需重新选择。
+          <Info size={13} /> 分享作品会保存在本机；导入的同步文件夹会保留副本，手动选择的本地文件刷新后需重新选择。
         </p>
       </BottomSheet>
 
@@ -3917,9 +4568,286 @@ export default function Prototype() {
         ) : null}
 
         {addTab === "baidu" && isNativeApp ? (
-          <p className="ty-add-hint">移动端暂不支持本机网盘服务，可使用本地文件或 HTTPS 直链。</p>
+          <div className="ty-add-panel ty-baidu-panel">
+            <p className="ty-add-hint">移动端暂不支持本机网盘服务，可在电脑上使用「按需缓存」；已下载到本机的同步文件夹仍可导入。</p>
+            <button
+              type="button"
+              className="ty-personal-card"
+              aria-label="导入同步文件夹"
+              onClick={openSyncFolderPicker}
+              disabled={syncImportBusy}
+            >
+              <span className="ty-personal-icon ty-personal-c"><FolderOpen size={23} weight="fill" /></span>
+              <span className="ty-personal-text">
+                <strong>导入同步文件夹</strong>
+                <span>{syncDirSupported ? "导入已下载的音乐，可离线播放" : "导入已下载的音乐（将改为多选文件）"}</span>
+              </span>
+              {syncImportBusy ? (
+                <SpinnerGap size={17} className="ty-spin" />
+              ) : (
+                <CaretRight size={17} weight="bold" className="ty-personal-caret" />
+              )}
+            </button>
+            <p className="ty-add-hint">
+              <Info size={14} /> 导入的音乐会另外占用本机空间；再次选择同一目录会更新，原文件不会被修改。
+              {syncStorageAvailable === false ? " 当前环境无法长期保存，关闭页面后需重新导入。" : ""}
+            </p>
+          </div>
         ) : addTab === "baidu" ? (
           <div className="ty-add-panel ty-baidu-panel">
+            {bdpanOpen ? (
+              /* ---- B: personal on-demand cache, opened only on demand ---- */
+              <div className="ty-bdpan-panel">
+                <div className="ty-bdpan-head">
+                  <button
+                    type="button"
+                    className="ty-baidu-back"
+                    aria-label="返回百度网盘入口"
+                    onClick={() => setBdpanOpen(false)}
+                  >
+                    <CaretLeft size={17} weight="bold" />
+                  </button>
+                  <div className="ty-bdpan-title">
+                    <strong>按需缓存</strong>
+                    <span>我的应用数据/bdpan</span>
+                  </div>
+                  <button
+                    type="button"
+                    className="ty-baidu-refresh-dir"
+                    aria-label="重新检测百度网盘服务"
+                    onClick={() => void probeBdpan()}
+                  >
+                    <ArrowCounterClockwise size={15} weight="bold" />
+                  </button>
+                </div>
+
+                <p className="ty-add-hint">
+                  <Info size={14} /> 只会读取「我的应用数据/bdpan」，点击歌曲后先下载再播放。
+                </p>
+
+                {bdpanPhase === "probing" ? (
+                  <div className="ty-baidu-checking">
+                    <SpinnerGap size={19} className="ty-spin" /> 正在检测百度网盘服务…
+                  </div>
+                ) : null}
+
+                {bdpanPhase === "unavailable" ? (
+                  <div className="ty-baidu-setup">
+                    <span className="ty-baidu-setup-icon"><Cloud size={24} weight="fill" /></span>
+                    <strong>未检测到百度网盘服务</strong>
+                    <p>{bdpanMessage || "本机服务未连接。"}</p>
+                    <p>请确认已安装官方 bdpan 3.9 或更高版本，并保持本机服务运行；装好后回到播放器点「重新检测」。本页面不会收集账号或密码。</p>
+                    <button type="button" className="ty-soft-block ty-baidu-retry" onClick={() => void probeBdpan()}>
+                      <ArrowCounterClockwise size={15} weight="bold" /> 重新检测
+                    </button>
+                    <button type="button" className="ty-soft-block" onClick={() => setSheet(null)}>
+                      回到播放器
+                    </button>
+                  </div>
+                ) : null}
+
+                {bdpanPhase === "disconnected" ? (
+                  <div className="ty-baidu-setup">
+                    <span className="ty-baidu-setup-icon"><Cloud size={24} weight="fill" /></span>
+                    <strong>百度网盘尚未登录</strong>
+                    {bdpanLoginExpired ? <p>登录已失效，请重新登录。</p> : null}
+                    <p>双击项目里的「登录百度网盘.command」，按提示在浏览器中授权。</p>
+                    <p>授权后回到终端完成登录，再点「重新检测」。</p>
+                    <button type="button" className="ty-primary-block ty-baidu-retry" onClick={() => void probeBdpan()}>
+                      <ArrowCounterClockwise size={15} weight="bold" /> 重新检测
+                    </button>
+                    <button type="button" className="ty-soft-block" onClick={() => setSheet(null)}>
+                      回到播放器
+                    </button>
+                  </div>
+                ) : null}
+
+                {bdpanPhase === "error" ? (
+                  <>
+                    <div className="ty-baidu-alert" role="alert">
+                      <WarningCircle size={17} weight="fill" />
+                      <span>{bdpanMessage || "网盘请求失败，请重试。"}</span>
+                    </div>
+                    <button type="button" className="ty-soft-block" onClick={() => void probeBdpan()}>
+                      <ArrowCounterClockwise size={15} weight="bold" /> 重试
+                    </button>
+                    <button type="button" className="ty-soft-block" onClick={() => setBdpanOpen(false)}>
+                      返回入口
+                    </button>
+                  </>
+                ) : null}
+
+                {bdpanPhase === "ready" ? (
+                  <>
+                    <div className="ty-baidu-breadcrumb">
+                      {!bdpanAtRoot ? (
+                        <button
+                          type="button"
+                          className="ty-baidu-back"
+                          aria-label="返回上级目录"
+                          onClick={() => void loadBdpanDir(bdpanParentDir(bdpanPath))}
+                        >
+                          <CaretLeft size={17} weight="bold" />
+                        </button>
+                      ) : null}
+                      <span className="ty-baidu-crumb" title={bdpanPath}>{bdpanPath}</span>
+                      <button
+                        type="button"
+                        className="ty-baidu-refresh-dir"
+                        aria-label="刷新网盘目录"
+                        onClick={() => void loadBdpanDir(bdpanPath)}
+                      >
+                        <ArrowCounterClockwise size={15} weight="bold" />
+                      </button>
+                    </div>
+
+                    {bdpanBusyEntry ? (
+                      <div className="ty-baidu-waiting">
+                        <SpinnerGap size={18} className="ty-spin" />
+                        <span>正在下载并缓存「{bdpanBusyEntry.name}」…首次播放可能需要等待。</span>
+                      </div>
+                    ) : null}
+
+                    {bdpanCacheError ? (
+                      <div className="ty-baidu-alert" role="alert">
+                        <WarningCircle size={17} weight="fill" />
+                        <span>{bdpanCacheError}</span>
+                        {bdpanFailedEntry ? (
+                          <button type="button" className="ty-text-btn" onClick={() => void cacheBdpanEntry(bdpanFailedEntry)}>
+                            重试
+                          </button>
+                        ) : null}
+                      </div>
+                    ) : null}
+
+                    {bdpanDirError ? (
+                      <div className="ty-baidu-dir-error" role="alert">
+                        <WarningCircle size={18} weight="fill" />
+                        <span>{bdpanDirError}</span>
+                        <button type="button" className="ty-soft-block" onClick={() => void loadBdpanDir(bdpanPath)}>
+                          <ArrowCounterClockwise size={14} weight="bold" /> 重试
+                        </button>
+                      </div>
+                    ) : null}
+
+                    <div className="ty-baidu-list-shell">
+                      <MobileScroll className="ty-sheet-scroll">
+                        {bdpanDirLoading ? (
+                          <div className="ty-baidu-loading">
+                            <SpinnerGap size={22} className="ty-spin" /> 正在读取网盘目录…
+                          </div>
+                        ) : null}
+                        {!bdpanDirLoading && !bdpanDirError && bdpanEntries.length === 0 ? (
+                          <div className="ty-empty ty-baidu-empty">
+                            <FolderOpen size={26} />
+                            <span>这个文件夹里没有可播放的音视频或子目录</span>
+                          </div>
+                        ) : null}
+                        <ul className="ty-baidu-entry-list">
+                          {bdpanEntries.map((entry) =>
+                            entry.isDir ? (
+                              <li key={`bdpan-d-${entry.id}`}>
+                                <button
+                                  type="button"
+                                  className="ty-baidu-entry-row ty-baidu-dir-row"
+                                  onClick={() => void loadBdpanDir(entry.path)}
+                                >
+                                  <span className="ty-baidu-entry-icon ty-baidu-dir-icon"><FolderSimple size={20} weight="fill" /></span>
+                                  <span className="ty-track-meta">
+                                    <span className="ty-track-title">{entry.name}</span>
+                                    <span className="ty-track-sub">文件夹</span>
+                                  </span>
+                                  <CaretRight size={16} weight="bold" className="ty-baidu-row-caret" />
+                                </button>
+                              </li>
+                            ) : (
+                              <li key={`bdpan-f-${entry.id}`}>
+                                <button
+                                  type="button"
+                                  className="ty-baidu-entry-row"
+                                  disabled={bdpanBusyId !== null}
+                                  onClick={() => void cacheBdpanEntry(entry)}
+                                >
+                                  <span className="ty-baidu-entry-icon ty-baidu-file-icon">
+                                    {entry.video ? <PlayRectangle size={18} weight="regular" /> : <MusicNotes size={18} weight="fill" />}
+                                  </span>
+                                  <span className="ty-track-meta">
+                                    <span className="ty-track-title">{entry.name}</span>
+                                    <span className="ty-track-sub">
+                                      {formatSize(entry.size)}
+                                      {entry.video ? " · 视频" : " · 音频"}
+                                      {entry.cached ? " · 已缓存" : ""}
+                                    </span>
+                                  </span>
+                                  {bdpanBusyId === entry.id ? (
+                                    <SpinnerGap size={17} className="ty-spin" />
+                                  ) : (
+                                    <span className="ty-add-mini"><DownloadSimple size={15} weight="bold" /></span>
+                                  )}
+                                </button>
+                              </li>
+                            ),
+                          )}
+                        </ul>
+                      </MobileScroll>
+                    </div>
+                    <p className="ty-add-hint">
+                      <Info size={14} /> 点击歌曲会先下载再播放；失败可再点一次重试。
+                    </p>
+                  </>
+                ) : null}
+              </div>
+            ) : (
+              <>
+                {/* ---- Personal-first entries ---- */}
+                <div className="ty-personal-block">
+                  <p className="ty-personal-title">选择听歌方式</p>
+                  <button type="button" className="ty-personal-card" aria-label="按需缓存" onClick={openBdpanPanel}>
+                    <span className="ty-personal-icon ty-personal-b"><CloudArrowDown size={23} weight="fill" /></span>
+                    <span className="ty-personal-text">
+                      <strong>按需缓存</strong>
+                      <span>选择「我的应用数据/bdpan」里的歌再下载</span>
+                    </span>
+                    <CaretRight size={17} weight="bold" className="ty-personal-caret" />
+                  </button>
+                  <button
+                    type="button"
+                    className="ty-personal-card"
+                    aria-label="导入同步文件夹"
+                    onClick={openSyncFolderPicker}
+                    disabled={syncImportBusy}
+                  >
+                    <span className="ty-personal-icon ty-personal-c"><FolderOpen size={23} weight="fill" /></span>
+                    <span className="ty-personal-text">
+                      <strong>导入同步文件夹</strong>
+                      <span>
+                        {syncDirSupported
+                          ? "导入已下载的音乐，可离线播放"
+                          : "导入已下载的音乐（将改为多选文件）"}
+                      </span>
+                    </span>
+                    {syncImportBusy ? (
+                      <SpinnerGap size={17} className="ty-spin" />
+                    ) : (
+                      <CaretRight size={17} weight="bold" className="ty-personal-caret" />
+                    )}
+                  </button>
+                  <p className="ty-add-hint">
+                    <Info size={14} /> 导入的音乐会另外占用本机空间；再次选择同一目录会更新，原文件不会被修改。
+                    {syncStorageAvailable === false ? " 当前环境无法长期保存，关闭页面后需重新导入。" : ""}
+                  </p>
+                </div>
+
+                <details className="ty-baidu-samples ty-dev-auth" open={showOAuthDirect || undefined}>
+                  <summary>
+                    <Cloud size={18} weight="fill" />
+                    <span className="ty-demo-summary-text">
+                      <strong>开发者授权 · 百度网盘应用</strong>
+                      <p>已有百度网盘开放平台应用时可用。</p>
+                    </span>
+                    <CaretRight size={16} weight="bold" className="ty-demo-chevron" />
+                  </summary>
+                  <div className="ty-dev-auth-body">
             {baiduAuthMessage || baiduStatus?.error ? (
               <div className="ty-baidu-alert" role="alert">
                 <WarningCircle size={17} weight="fill" />
@@ -4144,6 +5072,10 @@ export default function Prototype() {
                 )}
               </>
             )}
+                  </div>
+                </details>
+              </>
+            )}
           </div>
         ) : null}
 
@@ -4232,7 +5164,7 @@ export default function Prototype() {
           <div className="ty-detail-meta">
             <strong>{current.title}</strong>
             <span>{current.artist}</span>
-            <SourceBadge kind={current.kind} demo={current.demo} />
+            <SourceBadge kind={current.kind} demo={current.demo} label={current.sourceLabel} />
           </div>
         </div>
         <dl className="ty-detail-grid">
@@ -4257,7 +5189,16 @@ export default function Prototype() {
             </div>
           </div>
         ) : null}
-        {current.sizeLabel && current.kind !== "baidu" ? <p className="ty-sheet-note">文件大小：{current.sizeLabel}。{current.kind in shareLabels ? "已保存到本机，移除曲目将同时删除下载。" : "文件只在本机播放，刷新后需重新选择。"}</p> : null}
+        {current.sizeLabel && current.kind !== "baidu" ? (
+          <p className="ty-sheet-note">
+            文件大小：{current.sizeLabel}。
+            {current.kind in shareLabels
+              ? "已保存到本机，移除曲目将同时删除下载。"
+              : current.syncPath
+                ? "同步文件夹的副本保存在本机浏览器存储中，移除曲目不会删除源文件。"
+                : "文件只在本机播放，刷新后需重新选择。"}
+          </p>
+        ) : null}
         <div className="ty-detail-actions">
           <button type="button" className="ty-soft-block" onClick={retryCurrent}><ArrowCounterClockwise size={16} /> 重新加载</button>
           <button type="button" className="ty-soft-block" onClick={() => toggleFavorite(current.id)}>
