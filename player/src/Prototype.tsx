@@ -49,6 +49,10 @@ import {
   SignOut,
   CloudCheck,
   Bluetooth,
+  CaretUp,
+  PencilSimple,
+  ArrowUUpLeft,
+  Playlist as PlaylistIcon,
 } from "@phosphor-icons/react";
 import {
   BottomSheet,
@@ -57,6 +61,21 @@ import {
   useKeyboard,
   useMobileDevice,
 } from "./mobile";
+import {
+  MAX_PLAYLIST_NAME,
+  createPlaylistId,
+  isForeignPlaylistStore,
+  isPersistablePlaylistTrack,
+  normalizePlaylistName,
+  readPlaylistRaw,
+  readPlaylistStore,
+  serializePlaylistStore,
+  toPersistedTrack,
+  validatePlaylistName,
+  writePlaylistRaw,
+  type PersistedTrack,
+  type Playlist,
+} from "./playlists";
 
 /* ---------------------------------- types --------------------------------- */
 const isNativeApp = document.documentElement.hasAttribute("data-native");
@@ -80,7 +99,16 @@ type SheetName =
   | "queue"
   | "details"
   | "more"
+  | "playlists"
+  | "playlist"
+  | "playlist-add"
   | null;
+
+/** 播放歌单时复制的有序 ID 快照；null 表示按整个媒体库播放。 */
+interface QueueSnapshot {
+  playlistId: string;
+  trackIds: string[];
+}
 
 type TimerAction = "play" | "pause";
 
@@ -302,6 +330,81 @@ const DEMO_TRACKS: Track[] = [
   },
 ];
 
+/* ------------------------------- playlists ------------------------------- */
+
+interface InitialPlaylistState {
+  playlists: Playlist[];
+  extraTracks: Track[];
+  raw: string | null;
+}
+
+/**
+ * Read persisted playlists once on startup. Built-in demo IDs are stable; HTTP
+ * direct links are restored only when they still pass the same safety rules.
+ * Members that cannot survive a refresh (blob: files, real Baidu sessions) are
+ * dropped while the playlist itself and its recoverable members are kept.
+ */
+function loadInitialPlaylistState(): InitialPlaylistState {
+  const raw = readPlaylistRaw();
+  const stored = readPlaylistStore(raw, isNativeApp);
+  const knownIds = new Set(DEMO_TRACKS.map((track) => track.id));
+  const extraTracks: Track[] = [];
+
+  stored.tracks.forEach((saved) => {
+    if (knownIds.has(saved.id)) return;
+    knownIds.add(saved.id);
+    extraTracks.push({
+      id: saved.id,
+      title: saved.title,
+      artist: saved.artist,
+      sourceLabel: saved.sourceLabel,
+      kind: "http",
+      src: saved.src,
+      duration: saved.duration,
+      peaks: makePeaks(hashStringSeed(saved.id)),
+      video: saved.video,
+    });
+  });
+
+  const playlists = stored.playlists.map((playlist) => ({
+    ...playlist,
+    trackIds: playlist.trackIds.filter((id) => knownIds.has(id)),
+  }));
+
+  return { playlists, extraTracks, raw };
+}
+
+/** Local files, Baidu sessions and unsafe direct links cannot survive refresh. */
+function isSessionOnlyTrack(track: Track): boolean {
+  return !isPersistablePlaylistTrack(track, isNativeApp);
+}
+
+/** Next effective queue neighbor after removing tracks; null when none remain. */
+function nextQueueIdAfterRemoval(
+  removed: Set<string>,
+  snapshot: QueueSnapshot | null,
+  sourceTracks: Track[],
+  currentId: string,
+): string | null {
+  if (!snapshot) return null;
+  const available = new Set(sourceTracks.map((track) => track.id));
+  const remaining = snapshot.trackIds.filter((id) => !removed.has(id) && available.has(id));
+  if (remaining.length === 0) return null;
+
+  const index = snapshot.trackIds.indexOf(currentId);
+  if (index >= 0) {
+    for (let i = index + 1; i < snapshot.trackIds.length; i += 1) {
+      const id = snapshot.trackIds[i];
+      if (!removed.has(id) && available.has(id)) return id;
+    }
+    for (let i = index - 1; i >= 0; i -= 1) {
+      const id = snapshot.trackIds[i];
+      if (!removed.has(id) && available.has(id)) return id;
+    }
+  }
+  return remaining[0];
+}
+
 const SPEEDS = [0.75, 1, 1.25, 1.5, 1.75, 2];
 const TIMER_OPTIONS = [15, 30, 45, 60];
 
@@ -518,7 +621,10 @@ export default function Prototype() {
   const { device } = useMobileDevice();
   const keyboard = useKeyboard();
 
-  const [tracks, setTracks] = useState<Track[]>(DEMO_TRACKS);
+  const [initialPlaylistState] = useState<InitialPlaylistState>(loadInitialPlaylistState);
+  const [tracks, setTracks] = useState<Track[]>(() => [...DEMO_TRACKS, ...initialPlaylistState.extraTracks]);
+  const [playlists, setPlaylists] = useState<Playlist[]>(initialPlaylistState.playlists);
+  const [queue, setQueue] = useState<QueueSnapshot | null>(null);
   const [currentId, setCurrentId] = useState<string>(DEMO_TRACKS[0].id);
   const [favorites, setFavorites] = useState<Set<string>>(new Set(["demo-evening"]));
   const [filter, setFilter] = useState<"all" | "fav">("all");
@@ -539,6 +645,15 @@ export default function Prototype() {
   const [linkError, setLinkError] = useState("");
   const [libraryQuery, setLibraryQuery] = useState("");
   const [baiduFolderOpen, setBaiduFolderOpen] = useState(false);
+
+  // ---- Custom playlists ----
+  const [newPlaylistName, setNewPlaylistName] = useState("");
+  const [playlistNameError, setPlaylistNameError] = useState("");
+  const [editingPlaylistId, setEditingPlaylistId] = useState<string | null>(null);
+  const [renameDraft, setRenameDraft] = useState("");
+  const [confirmDeleteId, setConfirmDeleteId] = useState<string | null>(null);
+  const [activePlaylistId, setActivePlaylistId] = useState<string | null>(null);
+  const [pickIds, setPickIds] = useState<string[]>([]);
 
   // ---- Baidu netdisk connection & browser state ----
   const [baiduStatus, setBaiduStatus] = useState<BaiduStatus | null>(null);
@@ -581,9 +696,16 @@ export default function Prototype() {
   const playIntentRef = useRef(false);
   const currentIdRef = useRef(currentId);
   currentIdRef.current = currentId;
+  const queueRef = useRef<QueueSnapshot | null>(queue);
+  queueRef.current = queue;
   const tracksRefForError = useRef<Track[]>(tracks);
   tracksRefForError.current = tracks;
+  const baiduStatusRef = useRef<BaiduStatus | null>(baiduStatus);
+  baiduStatusRef.current = baiduStatus;
+  const playlistRawRef = useRef<string | null>(initialPlaylistState.raw);
+  const playlistsDirtyRef = useRef(false);
   const initialSeekPendingRef = useRef(true);
+  const storageWriteWarnedRef = useRef(false);
 
   const EMPTY_TRACK: Track = useMemo(
     () => ({
@@ -602,8 +724,51 @@ export default function Prototype() {
     () => tracks.find((t) => t.id === currentId) ?? tracks[0] ?? EMPTY_TRACK,
     [tracks, currentId, EMPTY_TRACK],
   );
-  const currentIndex = tracks.findIndex((t) => t.id === current?.id);
+  /** Effective queue: a playlist snapshot, or the whole library when null. */
+  const queueTracks = useMemo(() => {
+    if (!queue) return tracks;
+    const byId = new Map(tracks.map((track) => [track.id, track]));
+    return queue.trackIds
+      .map((id) => byId.get(id))
+      .filter((track): track is Track => Boolean(track));
+  }, [queue, tracks]);
+  const currentIndex = queueTracks.findIndex((t) => t.id === current?.id);
   const hasCurrentTrack = current.id !== "__empty__";
+  const queuePlaylist = queue ? playlists.find((p) => p.id === queue.playlistId) ?? null : null;
+  /** Whether the snapshot still equals the playlist's current effective order. */
+  const queueFollowsPlaylist = useCallback(
+    (playlist: Playlist | null) => {
+      if (!playlist || !queue || queue.playlistId !== playlist.id) return false;
+      const validIds = new Set(tracks.map((track) => track.id));
+      const currentIds = playlist.trackIds.filter((id) => validIds.has(id));
+      return (
+        currentIds.length === queue.trackIds.length &&
+        currentIds.every((id, index) => id === queue.trackIds[index])
+      );
+    },
+    [queue, tracks],
+  );
+  const queueSourceLabel = useMemo(() => {
+    if (!queue) return "全库";
+    return queueFollowsPlaylist(queuePlaylist)
+      ? `歌单「${queuePlaylist?.name ?? ""}」`
+      : "当前队列";
+  }, [queue, queuePlaylist, queueFollowsPlaylist]);
+  const activePlaylist = useMemo(
+    () => playlists.find((playlist) => playlist.id === activePlaylistId) ?? null,
+    [playlists, activePlaylistId],
+  );
+  const activePlaylistTracks = useMemo(() => {
+    if (!activePlaylist) return [] as Track[];
+    const byId = new Map(tracks.map((track) => [track.id, track]));
+    return activePlaylist.trackIds
+      .map((id) => byId.get(id))
+      .filter((track): track is Track => Boolean(track));
+  }, [activePlaylist, tracks]);
+  const totalPlaylistTracks = useMemo(
+    () => playlists.reduce((sum, playlist) => sum + playlist.trackIds.length, 0),
+    [playlists],
+  );
 
   const showToast = useCallback(
     (title: string, description?: string, actions?: ToastData["actions"], modeHint = false) => {
@@ -616,45 +781,79 @@ export default function Prototype() {
 
   /* --------------------------- baidu connection ---------------------------- */
 
-  const applyBaiduStatus = useCallback((status: BaiduStatus) => {
-    setBaiduStatus((prev) => {
+  /**
+   * Drop Baidu tracks for one expired/rotated session (or all sessions when
+   * omitted). Effective queue/playlist references are pruned by the tracks
+   * effect; the current item follows a safe queue neighbor or library fallback.
+   */
+  const removeBaiduTracksBySession = useCallback((sessionId?: string) => {
+    setTracks((prev) => {
+      const removedIds = new Set(
+        prev
+          .filter(
+            (track) =>
+              track.kind === "baidu" &&
+              (sessionId === undefined || track.baiduSessionId === sessionId),
+          )
+          .map((track) => track.id),
+      );
+      if (removedIds.size === 0) return prev;
+      const next = prev.filter((track) => !removedIds.has(track.id));
+      setFavorites((favorites) => {
+        if (![...removedIds].some((id) => favorites.has(id))) return favorites;
+        const updated = new Set(favorites);
+        removedIds.forEach((id) => updated.delete(id));
+        return updated;
+      });
+      if (removedIds.has(currentIdRef.current)) {
+        const neighbor = nextQueueIdAfterRemoval(
+          removedIds,
+          queueRef.current,
+          prev,
+          currentIdRef.current,
+        );
+        const fallbackId = neighbor ?? next[0]?.id ?? "";
+        playIntentRef.current = false;
+        setCurrentId(fallbackId);
+        if (!fallbackId) {
+          setPlaying(false);
+          const el = audioRef.current;
+          if (el) {
+            el.pause();
+            el.removeAttribute("src");
+            el.load();
+          }
+        }
+      }
+      return next;
+    });
+  }, []);
+
+  const applyBaiduStatus = useCallback(
+    (status: BaiduStatus) => {
+      const previous = baiduStatusRef.current;
       // A fresh auth success rotates sessionId; old media URLs then 401, so
-      // drop the previous session's baidu tracks (other sources stay intact).
+      // drop only the previous session's baidu tracks.
       if (
         status.connected &&
         status.sessionId &&
-        prev?.connected &&
-        prev.sessionId &&
-        prev.sessionId !== status.sessionId
+        previous?.connected &&
+        previous.sessionId &&
+        previous.sessionId !== status.sessionId
       ) {
-        setTracks((trackList) => {
-          const staleIds = new Set(
-            trackList.filter((t) => t.kind === "baidu" && t.baiduSessionId !== status.sessionId).map((t) => t.id),
-          );
-          if (staleIds.size === 0) return trackList;
-          const next = trackList.filter((t) => !staleIds.has(t.id));
-          if (staleIds.has(currentIdRef.current)) {
-            const fallback = next[0];
-            if (fallback) {
-              playIntentRef.current = false;
-              setCurrentId(fallback.id);
-            } else {
-              setCurrentId("");
-            }
-          }
-          return next;
-        });
+        removeBaiduTracksBySession(previous.sessionId);
+      }
+      setBaiduStatus(status);
+      setBaiduStatusState("ok");
+      setBaiduStatusError("");
+      if (status.connected) {
+        setBaiduAuthMessage("");
+        setBaiduPathStack((prev) => (prev.length === 0 && status.roots.length === 1 ? [status.roots[0]] : prev));
       }
       return status;
-    });
-    setBaiduStatusState("ok");
-    setBaiduStatusError("");
-    if (status.connected) {
-      setBaiduAuthMessage("");
-      setBaiduPathStack((prev) => (prev.length === 0 && status.roots.length === 1 ? [status.roots[0]] : prev));
-    }
-    return status;
-  }, []);
+    },
+    [removeBaiduTracksBySession],
+  );
 
   const refreshBaiduStatus = useCallback(async (): Promise<BaiduStatus | null> => {
     try {
@@ -740,37 +939,11 @@ export default function Prototype() {
     setBaiduPathStack([]);
     setBaiduNodes({});
     setBaiduNotice("");
-    // Remove every real baidu track and stop it if currently playing; other
-    // sources (demo/local/http) are preserved.
-    setTracks((prev) => {
-      const baiduIds = new Set(prev.filter((t) => t.kind === "baidu").map((t) => t.id));
-      const next = prev.filter((t) => t.kind !== "baidu");
-      setFavorites((fav) => {
-        const n = new Set(fav);
-        baiduIds.forEach((id) => n.delete(id));
-        return n;
-      });
-      if (baiduIds.has(currentIdRef.current)) {
-        const fallback = next[0];
-        if (fallback) {
-          playIntentRef.current = false;
-          setCurrentId(fallback.id);
-        } else {
-          playIntentRef.current = false;
-          setCurrentId("");
-          setPlaying(false);
-          const el = audioRef.current;
-          if (el) {
-            el.pause();
-            el.removeAttribute("src");
-            el.load();
-          }
-        }
-      }
-      return next;
-    });
-    showToast("已断开百度网盘", "网盘中的曲目已从媒体库移除。");
-  }, [showToast]);
+    // Remove every real baidu track; other sources are preserved. Playlist and
+    // effective queue references then drop via the tracks change.
+    removeBaiduTracksBySession();
+    showToast("已断开百度网盘", "网盘中的曲目已从媒体库、歌单和队列移除。");
+  }, [removeBaiduTracksBySession, showToast]);
 
   /* --------------------------- baidu folder browser ------------------------ */
 
@@ -785,6 +958,7 @@ export default function Prototype() {
   const loadBaiduDir = useCallback(
     async (dir: string, start = 0, append = false) => {
       const seq = ++baiduReqSeqRef.current;
+      const requestSession = baiduStatusRef.current?.sessionId;
       setBaiduNotice("");
       setBaiduNodes((prev) => {
         const existing = prev[dir];
@@ -830,8 +1004,12 @@ export default function Prototype() {
               ? err.message
               : "读取目录失败，请重试。";
         if (status === 401) {
-          setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
-          setBaiduAuthMessage(message);
+          // A re-auth may have completed while this old request was in flight.
+          if (requestSession && baiduStatusRef.current?.sessionId === requestSession) {
+            setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
+            setBaiduAuthMessage(message);
+            removeBaiduTracksBySession(requestSession);
+          }
         }
         setBaiduNodes((prev) => {
           const existing = prev[dir];
@@ -851,7 +1029,7 @@ export default function Prototype() {
         });
       }
     },
-    [],
+    [removeBaiduTracksBySession],
   );
 
   const enterBaiduRoot = useCallback(
@@ -1075,13 +1253,13 @@ export default function Prototype() {
 
   const goNext = useCallback(
     (auto = false) => {
-      if (tracks.length === 0) return;
-      if (auto && playMode === "normal" && currentIndex === tracks.length - 1) {
-        // Normal mode ends at the last track; the media has already ended.
+      if (queueTracks.length === 0) return;
+      if (auto && playMode === "normal" && currentIndex === queueTracks.length - 1) {
+        // Normal mode ends at the last queue item; the media has already ended.
         setPlaying(false);
         return;
       }
-      if (auto && (playMode === "repeat-one" || tracks.length === 1)) {
+      if (auto && (playMode === "repeat-one" || queueTracks.length === 1)) {
         // Natural end in repeat-one, or a single-item queue: restart in place.
         const el = audioRef.current;
         if (el) {
@@ -1095,23 +1273,23 @@ export default function Prototype() {
         return;
       }
       let nextIndex: number;
-      if (playMode === "shuffle" && tracks.length > 1) {
+      if (playMode === "shuffle" && queueTracks.length > 1) {
         // Pick a non-zero offset so the next track always differs from current.
-        const offset = 1 + Math.floor(Math.random() * (tracks.length - 1));
-        nextIndex = (currentIndex + offset) % tracks.length;
+        const offset = 1 + Math.floor(Math.random() * (queueTracks.length - 1));
+        nextIndex = (currentIndex + offset) % queueTracks.length;
       } else {
-        nextIndex = (currentIndex + 1) % tracks.length;
+        nextIndex = (currentIndex + 1) % queueTracks.length;
       }
-      playTrack(tracks[nextIndex].id, true);
+      playTrack(queueTracks[nextIndex].id, true);
     },
-    [tracks, currentIndex, playMode, playTrack, handlePlay],
+    [queueTracks, currentIndex, playMode, playTrack, handlePlay],
   );
 
   const goPrev = useCallback(() => {
-    if (tracks.length === 0) return;
-    const prevIndex = (currentIndex - 1 + tracks.length) % tracks.length;
-    playTrack(tracks[prevIndex].id, true);
-  }, [currentIndex, tracks, playTrack]);
+    if (queueTracks.length === 0) return;
+    const prevIndex = (currentIndex - 1 + queueTracks.length) % queueTracks.length;
+    playTrack(queueTracks[prevIndex].id, true);
+  }, [currentIndex, queueTracks, playTrack]);
 
   const toggleFavorite = (id: string) => {
     setFavorites((prev) => {
@@ -1121,6 +1299,262 @@ export default function Prototype() {
       return next;
     });
   };
+
+  /* ---------------------------- playlist actions --------------------------- */
+
+  const playFromLibrary = useCallback(
+    (id: string) => {
+      // Any direct library selection (and user-added media below) returns the
+      // playback source to the full library.
+      setQueue(null);
+      playTrack(id, true);
+    },
+    [playTrack],
+  );
+
+  const playPlaylist = useCallback(
+    (playlistId: string, startTrackId?: string) => {
+      const playlist = playlists.find((item) => item.id === playlistId);
+      if (!playlist) return;
+      const validIds = new Set(tracks.map((track) => track.id));
+      const orderedIds = playlist.trackIds.filter((id) => validIds.has(id));
+      if (orderedIds.length === 0) {
+        showToast("歌单里还没有可播放的曲目", "请先从媒体库添加歌曲。");
+        return;
+      }
+      const targetId =
+        startTrackId && orderedIds.includes(startTrackId) ? startTrackId : orderedIds[0];
+      setQueue({ playlistId, trackIds: orderedIds });
+      playTrack(targetId, true);
+    },
+    [playlists, tracks, playTrack, showToast],
+  );
+
+  const returnToFullLibrary = useCallback(() => {
+    setQueue(null);
+    showToast("已返回全库播放");
+  }, [showToast]);
+
+  const createPlaylist = () => {
+    const error = validatePlaylistName(newPlaylistName, playlists);
+    setPlaylistNameError(error);
+    if (error) return;
+    const name = normalizePlaylistName(newPlaylistName);
+    playlistsDirtyRef.current = true;
+    setPlaylists((prev) => [...prev, { id: createPlaylistId(), name, trackIds: [] }]);
+    setNewPlaylistName("");
+    keyboard.hide();
+    showToast("已创建歌单", name);
+  };
+
+  const beginRenamePlaylist = (playlist: Playlist) => {
+    setEditingPlaylistId(playlist.id);
+    setRenameDraft(playlist.name);
+    setConfirmDeleteId(null);
+    setPlaylistNameError("");
+  };
+
+  const cancelRenamePlaylist = () => {
+    setEditingPlaylistId(null);
+    setRenameDraft("");
+    setPlaylistNameError("");
+    keyboard.hide();
+  };
+
+  const commitRenamePlaylist = () => {
+    if (!editingPlaylistId) return;
+    const error = validatePlaylistName(renameDraft, playlists, editingPlaylistId);
+    setPlaylistNameError(error);
+    if (error) return;
+    const name = normalizePlaylistName(renameDraft);
+    playlistsDirtyRef.current = true;
+    setPlaylists((prev) =>
+      prev.map((playlist) =>
+        playlist.id === editingPlaylistId ? { ...playlist, name } : playlist,
+      ),
+    );
+    setEditingPlaylistId(null);
+    setRenameDraft("");
+    keyboard.hide();
+    showToast("已重命名歌单", name);
+  };
+
+  const deletePlaylist = (id: string) => {
+    playlistsDirtyRef.current = true;
+    setPlaylists((prev) => prev.filter((playlist) => playlist.id !== id));
+    setConfirmDeleteId(null);
+    setEditingPlaylistId((prev) => (prev === id ? null : prev));
+    // Deleting a playlist removes only its definition. The queue snapshot is a
+    // copy, so current playback, progress, mode and queue order stay untouched;
+    // the queue source simply becomes "当前队列" until the user returns to 全库.
+    if (activePlaylistId === id) {
+      setActivePlaylistId(null);
+      setPickIds([]);
+      setSheet("playlists");
+    }
+    showToast("已删除歌单", "当前队列与播放不受影响，歌曲与收藏仍保留。");
+  };
+
+  const confirmDeletePlaylist = confirmDeleteId
+    ? playlists.find((playlist) => playlist.id === confirmDeleteId) ?? null
+    : null;
+
+  const openPlaylistDetail = (id: string) => {
+    keyboard.hide();
+    setActivePlaylistId(id);
+    setPickIds([]);
+    setPlaylistNameError("");
+    setSheet("playlist");
+  };
+
+  const openPlaylistPicker = () => {
+    keyboard.hide();
+    setPickIds([]);
+    setSheet("playlist-add");
+  };
+
+  const backToPlaylists = () => {
+    keyboard.hide();
+    setPickIds([]);
+    setSheet("playlists");
+  };
+
+  const movePlaylistTrack = (trackId: string, direction: -1 | 1) => {
+    if (!activePlaylistId) return;
+    playlistsDirtyRef.current = true;
+    setPlaylists((prev) =>
+      prev.map((playlist) => {
+        if (playlist.id !== activePlaylistId) return playlist;
+        const index = playlist.trackIds.indexOf(trackId);
+        const target = index + direction;
+        if (index < 0 || target < 0 || target >= playlist.trackIds.length) return playlist;
+        const trackIds = [...playlist.trackIds];
+        [trackIds[index], trackIds[target]] = [trackIds[target], trackIds[index]];
+        return { ...playlist, trackIds };
+      }),
+    );
+    keyboard.hide();
+  };
+
+  const removePlaylistTrack = (trackId: string) => {
+    if (!activePlaylistId) return;
+    playlistsDirtyRef.current = true;
+    setPlaylists((prev) =>
+      prev.map((playlist) =>
+        playlist.id === activePlaylistId
+          ? { ...playlist, trackIds: playlist.trackIds.filter((id) => id !== trackId) }
+          : playlist,
+      ),
+    );
+    showToast("已从歌单移除", "歌曲仍在媒体库中。");
+  };
+
+  const togglePick = (id: string) => {
+    setPickIds((prev) => (prev.includes(id) ? prev.filter((item) => item !== id) : [...prev, id]));
+  };
+
+  const addPickedToPlaylist = () => {
+    if (!activePlaylist) return;
+    const existing = new Set(activePlaylist.trackIds);
+    const valid = new Set(tracks.map((track) => track.id));
+    const toAdd = pickIds.filter((id) => valid.has(id) && !existing.has(id));
+    if (toAdd.length === 0) {
+      showToast("没有可添加的曲目", "所选曲目已在歌单中。");
+      return;
+    }
+    playlistsDirtyRef.current = true;
+    setPlaylists((prev) =>
+      prev.map((playlist) =>
+        playlist.id === activePlaylist.id
+          ? { ...playlist, trackIds: [...playlist.trackIds, ...toAdd] }
+          : playlist,
+      ),
+    );
+    setPickIds([]);
+    setSheet("playlist");
+    showToast("已添加到歌单", `${toAdd.length} 首`);
+  };
+
+  // Drop references to media removed from the library (manual delete, Baidu
+  // session rotation or disconnect). Playlists stay; only stale members go.
+  useEffect(() => {
+    const validIds = new Set(tracks.map((track) => track.id));
+    setPlaylists((prev) => {
+      let changed = false;
+      const next = prev.map((playlist) => {
+        const trackIds = playlist.trackIds.filter((id) => validIds.has(id));
+        if (trackIds.length === playlist.trackIds.length) return playlist;
+        changed = true;
+        return { ...playlist, trackIds };
+      });
+      if (changed) playlistsDirtyRef.current = true;
+      return changed ? next : prev;
+    });
+    setQueue((prev) => {
+      if (!prev) return prev;
+      const trackIds = prev.trackIds.filter((id) => validIds.has(id));
+      if (trackIds.length === prev.trackIds.length) return prev;
+      if (trackIds.length === 0) return null;
+      return { ...prev, trackIds };
+    });
+  }, [tracks]);
+
+  // Persist only playlists plus built-in IDs and minimal recoverable HTTP links.
+  // Session-only IDs (local blob, real Baidu, unsafe links) are never written.
+  const persistPlaylists = useCallback(() => {
+    const byId = new Map(tracks.map((track) => [track.id, track]));
+    const savedById = new Map<string, PersistedTrack>();
+    const savedPlaylists = playlists.map((playlist) => ({
+      ...playlist,
+      trackIds: playlist.trackIds.filter((id) => {
+        const track = byId.get(id);
+        if (!track) return false;
+        if (track.demo) return true;
+        const saved = toPersistedTrack(track, isNativeApp);
+        if (!saved) return false;
+        savedById.set(saved.id, saved);
+        return true;
+      }),
+    }));
+    const raw = serializePlaylistStore(savedPlaylists, [...savedById.values()]);
+    if (raw === playlistRawRef.current) return;
+
+    const warnOnce = (title: string, description: string) => {
+      if (storageWriteWarnedRef.current) return;
+      storageWriteWarnedRef.current = true;
+      showToast(title, description);
+    };
+
+    const currentRaw = readPlaylistRaw();
+    if (currentRaw !== playlistRawRef.current) {
+      // Another tab (or a newer app version) changed the store since our last
+      // read/write. Never clobber it; the user is told to refresh.
+      if (currentRaw !== null && isForeignPlaylistStore(currentRaw)) {
+        warnOnce("歌单数据格式已更新", "为避免覆盖其他版本，本次修改未写入本机。");
+      } else {
+        warnOnce("歌单已在其他页面更新", "本次修改未保存，请刷新后重试。");
+      }
+      return;
+    }
+    if (currentRaw && isForeignPlaylistStore(currentRaw)) {
+      warnOnce("歌单数据格式已更新", "为避免覆盖其他版本，本次修改未写入本机。");
+      return;
+    }
+    if (!writePlaylistRaw(raw)) {
+      warnOnce("歌单未能保存", "浏览器禁止写入本地存储，本次修改仅在当前页面有效。");
+      return;
+    }
+    playlistRawRef.current = raw;
+  }, [playlists, tracks, showToast]);
+
+  useEffect(() => {
+    // Initial load already reflects the stored data; unrelated playback or
+    // media metadata changes must not rewrite localStorage.
+    if (!playlistsDirtyRef.current) return;
+    persistPlaylists();
+    // Only playlist mutations (marks below) trigger a write.
+    // eslint-disable-next-line react-hooks/exhaustive-deps
+  }, [playlists]);
 
   /* ------------------------------ adding media ----------------------------- */
 
@@ -1141,6 +1575,7 @@ export default function Prototype() {
       if (options?.autoplayFirst !== false) {
         // User-added files start immediately; imported video defaults to 只听.
         setMode("listen");
+        setQueue(null);
         const first = incoming[0];
         if (first.id === currentIdRef.current) {
           void handlePlay();
@@ -1277,6 +1712,7 @@ export default function Prototype() {
     }
     setSheet(null);
     setMode("listen");
+    setQueue(null);
     if (sample.id === currentIdRef.current) {
       void handlePlay();
     } else {
@@ -1603,19 +2039,29 @@ export default function Prototype() {
       const failedId = currentIdRef.current;
       const failedTrack = tracksRefForError.current.find((t) => t.id === failedId);
       if (failedTrack?.kind === "baidu" && failedTrack.baiduSessionId) {
+        const failedSession = failedTrack.baiduSessionId;
         // Probe the media URL to distinguish an expired session (401) from a
         // plain unsupported format. The media element itself hides status codes.
         fetch(failedTrack.src, { method: "HEAD" })
           .then((res) => {
+            // Ignore a late response if the user already switched tracks or a
+            // newer Baidu session took over.
+            if (currentIdRef.current !== failedId) return;
             if (res.status === 401 || res.status === 403) {
+              if (baiduStatusRef.current?.sessionId !== failedSession) return;
               setLoadError("百度网盘授权已过期，请重新连接后再播放。");
               setBaiduStatus((prev) => (prev ? { ...prev, connected: false, sessionId: undefined } : prev));
               setBaiduAuthMessage("授权已过期，请重新连接百度网盘。");
+              removeBaiduTracksBySession(failedSession);
             } else {
               setLoadError("网盘媒体暂时无法播放，可重试或重新连接。");
             }
           })
-          .catch(() => setLoadError("网盘媒体加载失败：服务不可用或网络异常。"));
+          .catch(() => {
+            if (currentIdRef.current === failedId) {
+              setLoadError("网盘媒体加载失败：服务不可用或网络异常。");
+            }
+          });
         return;
       }
       setLoadError("媒体加载失败：格式可能不受支持，或来源无法访问。");
@@ -1636,7 +2082,7 @@ export default function Prototype() {
       el.removeEventListener("ended", onEnded);
       el.removeEventListener("error", onError);
     };
-  }, [goNext]);
+  }, [goNext, removeBaiduTracksBySession]);
 
   // Keep duration in sync if the track record carries a known length.
   useEffect(() => {
@@ -1655,44 +2101,75 @@ export default function Prototype() {
   };
 
   const removeTrack = (id: string) => {
-    setTracks((prev) => {
-      const idx = prev.findIndex((t) => t.id === id);
-      const next = prev.filter((t) => t.id !== id);
-      const removed = prev[idx];
-      if (removed?.blobUrl) {
-        URL.revokeObjectURL(removed.blobUrl);
-        objectUrlsRef.current.delete(removed.blobUrl);
-      }
-      setFavorites((fav) => {
-        if (!fav.has(id)) return fav;
-        const n = new Set(fav);
-        n.delete(id);
-        return n;
-      });
-      if (id === currentId) {
-        if (next.length > 0) {
-          setCurrentId(next[Math.min(idx, next.length - 1)].id);
-        } else {
-          // Queue emptied: stop the shared element and clear stale state.
-          playIntentRef.current = false;
-          setCurrentId("");
-          setPlaying(false);
-          const el = audioRef.current;
-          if (el) {
-            el.pause();
-            el.removeAttribute("src");
-            el.load();
-          }
-        }
-      }
+    const index = tracks.findIndex((track) => track.id === id);
+    if (index < 0) return;
+    const removed = tracks[index];
+    const nextTracks = tracks.filter((track) => track.id !== id);
+    const wasCurrent = id === currentIdRef.current;
+    // Prefer the effective queue's neighbor before the snapshot is pruned.
+    const queueNeighbor = wasCurrent
+      ? nextQueueIdAfterRemoval(new Set([id]), queue, tracks, id)
+      : null;
+
+    if (removed?.blobUrl) {
+      URL.revokeObjectURL(removed.blobUrl);
+      objectUrlsRef.current.delete(removed.blobUrl);
+    }
+    setTracks(nextTracks);
+    setFavorites((fav) => {
+      if (!fav.has(id)) return fav;
+      const next = new Set(fav);
+      next.delete(id);
       return next;
     });
+    setPlaylists((prev) => {
+      let changed = false;
+      const next = prev.map((playlist) => {
+        if (!playlist.trackIds.includes(id)) return playlist;
+        changed = true;
+        return { ...playlist, trackIds: playlist.trackIds.filter((trackId) => trackId !== id) };
+      });
+      if (changed) playlistsDirtyRef.current = true;
+      return changed ? next : prev;
+    });
+    if (queue) {
+      const trackIds = queue.trackIds.filter((trackId) => trackId !== id);
+      setQueue(trackIds.length === 0 ? null : { ...queue, trackIds });
+    }
+
+    if (wasCurrent) {
+      const fallbackId =
+        queueNeighbor ??
+        (nextTracks.length > 0
+          ? nextTracks[Math.min(index, nextTracks.length - 1)].id
+          : "");
+      playIntentRef.current = false;
+      if (fallbackId) {
+        setCurrentId(fallbackId);
+      } else {
+        // Nothing left: stop the shared element and clear stale state.
+        setCurrentId("");
+        setPlaying(false);
+        const el = audioRef.current;
+        if (el) {
+          el.pause();
+          el.removeAttribute("src");
+          el.load();
+        }
+      }
+    }
   };
 
   const openSheet = (name: SheetName) => {
     keyboard.hide();
     if (name === "output") void loadOutputs();
     setSheet(name);
+  };
+
+  /** Dismiss the simulated keyboard before any sheet close path. */
+  const closeSheetOnChange = (name: Exclude<SheetName, null>) => (open: boolean) => {
+    if (!open) keyboard.hide();
+    setSheet(open ? name : null);
   };
 
   const isVideoMode = mode === "video" && current?.video;
@@ -1982,7 +2459,7 @@ export default function Prototype() {
       {/* ============================== Sheets ============================== */}
 
       {/* Library */}
-      <BottomSheet open={sheet === "library"} onOpenChange={(o) => setSheet(o ? "library" : null)} title="媒体库" description="内置演示、本地文件、百度网盘与 HTTP 直链">
+      <BottomSheet open={sheet === "library"} onOpenChange={closeSheetOnChange("library")} title="媒体库" description="内置演示、本地文件、百度网盘与 HTTP 直链">
         <button type="button" className="sheet-close" aria-label="关闭媒体库" onClick={() => { keyboard.hide(); setSheet(null); }}><X size={18}/></button>
               <div className="ty-sheet-search">
           <MagnifyingGlass size={17} />
@@ -2004,6 +2481,32 @@ export default function Prototype() {
             <Plus size={14} weight="bold" /> 添加资源
           </button>
         </div>
+
+        <button
+          type="button"
+          className="ty-playlist-entry"
+          data-testid="playlists-entry"
+          onClick={() => {
+            keyboard.hide();
+            setPlaylistNameError("");
+            setEditingPlaylistId(null);
+            setConfirmDeleteId(null);
+            setSheet("playlists");
+          }}
+        >
+          <span className="ty-playlist-entry-icon">
+            <PlaylistIcon size={21} weight="bold" />
+          </span>
+          <span className="ty-playlist-entry-text">
+            <strong>我的歌单</strong>
+            <small>
+              {playlists.length > 0
+                ? `${playlists.length} 个歌单 · ${totalPlaylistTracks} 首`
+                : "创建歌单，按自己的顺序播放"}
+            </small>
+          </span>
+          <CaretRight size={17} weight="bold" />
+        </button>
 
         <div className="ty-source-grid">
           <button type="button" className="ty-source-card" onClick={() => { setAddTab("local"); setSheet("add"); }}>
@@ -2033,7 +2536,7 @@ export default function Prototype() {
                 return (
                   <li key={t.id}>
                     <div className={`ty-track-row${active ? " is-active" : ""}`}>
-                      <button type="button" className="ty-track-main" onClick={() => { playTrack(t.id); setSheet(null); }}>
+                      <button type="button" className="ty-track-main" onClick={() => { playFromLibrary(t.id); setSheet(null); }}>
                         <span className="ty-track-index">
                           {active && playing ? <Pause size={13} weight="fill" /> : active ? <WaveformIcon size={14} weight="bold" /> : <CaretRight size={14} weight="fill" />}
                         </span>
@@ -2079,7 +2582,7 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* Add resource */}
-      <BottomSheet open={sheet === "add"} onOpenChange={(o) => setSheet(o ? "add" : null)} title="添加音视频" description="视频默认只听，可随时切换画面">
+      <BottomSheet open={sheet === "add"} onOpenChange={closeSheetOnChange("add")} title="添加音视频" description="视频默认只听，可随时切换画面">
         <div className="ty-tabs">
           {([
             ["local", "本地文件", UploadSimple],
@@ -2376,7 +2879,7 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* More */}
-      <BottomSheet open={sheet === "more"} onOpenChange={(o) => setSheet(o ? "more" : null)} title="更多">
+      <BottomSheet open={sheet === "more"} onOpenChange={closeSheetOnChange("more")} title="更多">
         <div className="ty-action-list">
           <button type="button" className="ty-action-row" onClick={() => setSheet("add")}>
             <span className="ty-action-icon"><Plus size={20} weight="bold" /></span>
@@ -2390,7 +2893,7 @@ export default function Prototype() {
           </button>
           <button type="button" className="ty-action-row" onClick={() => setSheet("queue")}>
             <span className="ty-action-icon"><ListChecks size={20} /></span>
-            <span className="ty-action-text"><strong>播放队列</strong><small>{tracks.length} 首作品</small></span>
+            <span className="ty-action-text"><strong>播放队列</strong><small>{queueTracks.length} 首作品</small></span>
             <CaretRight size={17} />
           </button>
           <button type="button" className="ty-action-row" onClick={() => setSheet("library")}>
@@ -2401,8 +2904,455 @@ export default function Prototype() {
         </div>
       </BottomSheet>
 
+      {/* My playlists */}
+      <BottomSheet
+        open={sheet === "playlists"}
+        onOpenChange={(open) => {
+          if (!open) {
+            keyboard.hide();
+            setEditingPlaylistId(null);
+            setConfirmDeleteId(null);
+            setPlaylistNameError("");
+          }
+          setSheet(open ? "playlists" : null);
+        }}
+        title="我的歌单"
+        description="把媒体库中的歌曲按自己的顺序收进歌单"
+      >
+        <button
+          type="button"
+          className="sheet-close"
+          aria-label="关闭我的歌单"
+          onClick={() => {
+            keyboard.hide();
+            setSheet(null);
+          }}
+        >
+          <X size={18} />
+        </button>
+
+        {confirmDeletePlaylist ? (
+          <div
+            className="ty-playlist-confirm ty-playlist-confirm-bar"
+            role="alertdialog"
+            aria-label={`确认删除歌单 ${confirmDeletePlaylist.name}`}
+          >
+            <span>删除「{confirmDeletePlaylist.name}」？歌曲、媒体库与收藏都会保留。</span>
+            <div className="ty-playlist-confirm-actions">
+              <button
+                type="button"
+                className="ty-playlist-cancel"
+                onClick={() => setConfirmDeleteId(null)}
+              >
+                取消
+              </button>
+              <button
+                type="button"
+                className="ty-playlist-danger"
+                aria-label={`确认删除歌单 ${confirmDeletePlaylist.name}`}
+                onClick={() => deletePlaylist(confirmDeletePlaylist.id)}
+              >
+                确认删除
+              </button>
+            </div>
+          </div>
+        ) : editingPlaylistId ? (
+          <form
+            className="ty-playlist-rename ty-playlist-rename-bar"
+            onSubmit={(event) => {
+              event.preventDefault();
+              commitRenamePlaylist();
+            }}
+          >
+            <KeyboardInput
+              value={renameDraft}
+              onChange={(event) => {
+                setRenameDraft(event.target.value);
+                if (playlistNameError) setPlaylistNameError("");
+              }}
+              aria-label="歌单名称"
+              maxLength={MAX_PLAYLIST_NAME}
+            />
+            <button type="submit" className="ty-playlist-rename-save" aria-label="保存名称">
+              <Check size={16} weight="bold" /> 保存
+            </button>
+            <button
+              type="button"
+              className="ty-playlist-row-action"
+              aria-label="取消重命名"
+              onClick={cancelRenamePlaylist}
+            >
+              <X size={17} />
+            </button>
+          </form>
+        ) : (
+          <form
+            className="ty-playlist-create"
+            onSubmit={(event) => {
+              event.preventDefault();
+              createPlaylist();
+            }}
+          >
+            <KeyboardInput
+              value={newPlaylistName}
+              onChange={(event) => {
+                setNewPlaylistName(event.target.value);
+                if (playlistNameError) setPlaylistNameError("");
+              }}
+              placeholder="输入歌单名称"
+              aria-label="新歌单名称"
+              maxLength={MAX_PLAYLIST_NAME}
+              data-testid="playlist-name-input"
+            />
+            <button type="submit" className="ty-playlist-create-btn" aria-label="新建歌单">
+              <Plus size={16} weight="bold" />
+              <span>新建</span>
+            </button>
+          </form>
+        )}
+        {playlistNameError ? (
+          <p className="ty-field-error" role="alert">
+            <WarningCircle size={14} /> {playlistNameError}
+          </p>
+        ) : null}
+
+        <div
+          className="ty-list-shell ty-playlist-shell"
+          style={{
+            height:
+              playlists.length === 0
+                ? 120
+                : Math.min(290, playlists.length * 58 + 10),
+          }}
+        >
+          <MobileScroll className="ty-sheet-scroll">
+            <ul className="ty-playlist-list">
+              {playlists.map((playlist) => {
+                return (
+                  <li key={playlist.id} data-playlist-id={playlist.id}>
+                    <div className="ty-playlist-row">
+                      <button
+                        type="button"
+                        className="ty-playlist-open"
+                        aria-label={`打开歌单 ${playlist.name}`}
+                        onClick={() => openPlaylistDetail(playlist.id)}
+                      >
+                        <span className="ty-playlist-icon">
+                          <PlaylistIcon size={19} weight="bold" />
+                        </span>
+                        <span className="ty-playlist-meta">
+                          <span className="ty-playlist-name">{playlist.name}</span>
+                          <span className="ty-playlist-count">{playlist.trackIds.length} 首</span>
+                        </span>
+                        <CaretRight size={17} weight="bold" />
+                      </button>
+                      <button
+                        type="button"
+                        className="ty-playlist-row-action"
+                        aria-label={`重命名歌单 ${playlist.name}`}
+                        onClick={() => beginRenamePlaylist(playlist)}
+                      >
+                        <PencilSimple size={17} />
+                      </button>
+                      <button
+                        type="button"
+                        className="ty-playlist-row-action is-danger"
+                        aria-label={`删除歌单 ${playlist.name}`}
+                        onClick={() => {
+                          setConfirmDeleteId(confirmDeleteId === playlist.id ? null : playlist.id);
+                          setEditingPlaylistId(null);
+                          setPlaylistNameError("");
+                          keyboard.hide();
+                        }}
+                      >
+                        <Trash size={17} />
+                      </button>
+                    </div>
+                  </li>
+                );
+              })}
+              {playlists.length === 0 ? (
+                <li className="ty-empty">
+                  <PlaylistIcon size={28} />
+                  <span>还没有歌单，先新建一个</span>
+                </li>
+              ) : null}
+            </ul>
+          </MobileScroll>
+        </div>
+        <p className="ty-sheet-note">
+          <Info size={13} /> 歌单保存在本机：内置演示与可恢复的直链刷新后保留；本地文件、百度网盘等仅本次有效。
+        </p>
+      </BottomSheet>
+
+      {/* Playlist detail */}
+      <BottomSheet
+        open={sheet === "playlist"}
+        onOpenChange={(open) => {
+          if (!open) {
+            keyboard.hide();
+            setPickIds([]);
+          }
+          setSheet(open ? "playlist" : null);
+        }}
+        title={activePlaylist?.name ?? "歌单"}
+        description={activePlaylist ? `${activePlaylistTracks.length} 首 · 按歌单顺序播放` : undefined}
+        snap={0.82}
+      >
+        <div className="ty-playlist-nav">
+          <button
+            type="button"
+            className="ty-playlist-back"
+            aria-label="返回我的歌单"
+            onClick={backToPlaylists}
+          >
+            <CaretLeft size={17} weight="bold" /> 我的歌单
+          </button>
+          <button
+            type="button"
+            className="ty-playlist-row-action"
+            aria-label="关闭歌单"
+            onClick={() => {
+              keyboard.hide();
+              setSheet(null);
+            }}
+          >
+            <X size={17} />
+          </button>
+        </div>
+
+        {!activePlaylist ? (
+          <div className="ty-empty">
+            <MusicNotes size={26} />
+            <span>歌单不存在或已被删除</span>
+          </div>
+        ) : (
+          <>
+            <div className="ty-playlist-actions">
+              <button
+                type="button"
+                className="ty-primary-block ty-playlist-play"
+                data-testid="playlist-play-all"
+                aria-label={`播放歌单 ${activePlaylist.name}`}
+                disabled={activePlaylistTracks.length === 0}
+                onClick={() => playPlaylist(activePlaylist.id)}
+              >
+                <Play size={17} weight="fill" /> 播放全部
+              </button>
+              <button
+                type="button"
+                className="ty-soft-block ty-playlist-add-btn"
+                aria-label="添加曲目"
+                onClick={openPlaylistPicker}
+              >
+                <Plus size={16} weight="bold" /> 添加曲目
+              </button>
+            </div>
+
+            {queue?.playlistId === activePlaylist.id ? (
+              <div className="ty-queue-source">
+                <span className="ty-queue-source-label">
+                  {queueFollowsPlaylist(activePlaylist)
+                    ? `正在播放此歌单 · ${queueTracks.length} 首`
+                    : `当前队列 · ${queueTracks.length} 首`}
+                </span>
+                <button
+                  type="button"
+                  className="ty-queue-source-back"
+                  aria-label="返回全库播放"
+                  onClick={returnToFullLibrary}
+                >
+                  <ArrowUUpLeft size={14} weight="bold" /> 返回全库
+                </button>
+              </div>
+            ) : null}
+
+            <div
+              className="ty-list-shell ty-playlist-member-shell"
+              style={{
+                height:
+                  activePlaylistTracks.length === 0
+                    ? 150
+                    : Math.min(320, activePlaylistTracks.length * 56 + 10),
+              }}
+            >
+              <MobileScroll className="ty-sheet-scroll">
+                <ul className="ty-playlist-members">
+                  {activePlaylistTracks.map((track, index) => {
+                    const active = track.id === current?.id;
+                    return (
+                      <li
+                        key={track.id}
+                        className={`ty-playlist-member${active ? " is-active" : ""}`}
+                        data-track-id={track.id}
+                      >
+                        <button
+                          type="button"
+                          className="ty-playlist-member-main"
+                          aria-label={`从歌单播放 ${track.title}`}
+                          onClick={() => playPlaylist(activePlaylist.id, track.id)}
+                        >
+                          <span className="ty-queue-index">
+                            {active && playing ? (
+                              <Pause size={13} weight="fill" />
+                            ) : (
+                              String(index + 1).padStart(2, "0")
+                            )}
+                          </span>
+                          <TrackThumb track={track} size={42} />
+                          <span className="ty-track-meta">
+                            <span className="ty-track-title">{track.title}</span>
+                            <span className="ty-track-sub">
+                              {track.artist} · {track.video ? "视频" : "音频"}
+                            </span>
+                          </span>
+                        </button>
+                        <div className="ty-playlist-member-tools">
+                          <button
+                            type="button"
+                            aria-label={`上移 ${track.title}`}
+                            disabled={index === 0}
+                            onClick={() => movePlaylistTrack(track.id, -1)}
+                          >
+                            <CaretUp size={15} weight="bold" />
+                          </button>
+                          <button
+                            type="button"
+                            aria-label={`下移 ${track.title}`}
+                            disabled={index === activePlaylistTracks.length - 1}
+                            onClick={() => movePlaylistTrack(track.id, 1)}
+                          >
+                            <CaretDown size={15} weight="bold" />
+                          </button>
+                          <button
+                            type="button"
+                            className="is-danger"
+                            aria-label={`从歌单移除 ${track.title}`}
+                            onClick={() => removePlaylistTrack(track.id)}
+                          >
+                            <Trash size={15} />
+                          </button>
+                        </div>
+                      </li>
+                    );
+                  })}
+                  {activePlaylistTracks.length === 0 ? (
+                    <li className="ty-empty">
+                      <MusicNotes size={26} />
+                      <span>歌单还是空的</span>
+                      <button
+                        type="button"
+                        className="ty-soft-block ty-playlist-empty-add"
+                        aria-label="从媒体库添加"
+                        onClick={openPlaylistPicker}
+                      >
+                        <Plus size={15} weight="bold" /> 从媒体库添加
+                      </button>
+                    </li>
+                  ) : null}
+                </ul>
+              </MobileScroll>
+            </div>
+            <p className="ty-sheet-note">
+              <Info size={13} /> 点按曲目会从所选位置开始播放此歌单；编辑歌单不会打断当前播放。移除成员只影响歌单，不删除媒体库文件与收藏。
+            </p>
+          </>
+        )}
+      </BottomSheet>
+
+      {/* Add tracks to playlist */}
+      <BottomSheet
+        open={sheet === "playlist-add"}
+        onOpenChange={(open) => {
+          if (!open) {
+            keyboard.hide();
+            setPickIds([]);
+          }
+          setSheet(open ? "playlist-add" : null);
+        }}
+        title="添加到歌单"
+        description={activePlaylist ? `${activePlaylist.name} · 从媒体库多选` : undefined}
+      >
+        <div className="ty-playlist-nav">
+          <button
+            type="button"
+            className="ty-playlist-back"
+            aria-label="返回歌单详情"
+            onClick={() => {
+              keyboard.hide();
+              setPickIds([]);
+              setSheet("playlist");
+            }}
+          >
+            <CaretLeft size={17} weight="bold" /> 返回歌单
+          </button>
+          <span className="ty-playlist-pick-count">{pickIds.length} 首已选</span>
+        </div>
+
+        <div
+          className="ty-list-shell ty-playlist-pick-shell"
+          style={{ height: Math.min(360, Math.max(120, tracks.length * 54 + 10)) }}
+        >
+          <MobileScroll className="ty-sheet-scroll">
+            <ul className="ty-pick-list">
+              {tracks.map((track) => {
+                const existing = activePlaylist?.trackIds.includes(track.id) ?? false;
+                const checked = pickIds.includes(track.id);
+                const sessionOnly = isSessionOnlyTrack(track);
+                return (
+                  <li key={track.id}>
+                    <button
+                      type="button"
+                      role="checkbox"
+                      aria-checked={existing || checked}
+                      aria-label={existing ? `已在歌单：${track.title}` : `选择 ${track.title}`}
+                      disabled={existing}
+                      className={`ty-pick-row${existing ? " is-existing" : ""}${checked ? " is-checked" : ""}`}
+                      onClick={() => {
+                        if (!existing) togglePick(track.id);
+                      }}
+                    >
+                      <span className="ty-pick-box">
+                        {existing || checked ? <Check size={13} weight="bold" /> : null}
+                      </span>
+                      <TrackThumb track={track} size={40} />
+                      <span className="ty-track-meta">
+                        <span className="ty-track-title">{track.title}</span>
+                        <span className="ty-track-sub">
+                          {track.artist} · {track.sourceLabel}
+                        </span>
+                      </span>
+                      {existing ? (
+                        <span className="ty-pick-tag">已在歌单</span>
+                      ) : sessionOnly ? (
+                        <span className="ty-pick-tag is-session" title="刷新后会从歌单移除">
+                          仅本次
+                        </span>
+                      ) : null}
+                    </button>
+                  </li>
+                );
+              })}
+            </ul>
+          </MobileScroll>
+        </div>
+
+        <button
+          type="button"
+          className="ty-primary-block"
+          data-testid="playlist-add-confirm"
+          disabled={pickIds.length === 0}
+          onClick={addPickedToPlaylist}
+        >
+          <Plus size={17} weight="bold" /> 添加 {pickIds.length} 首
+        </button>
+        <p className="ty-sheet-note">
+          <Info size={13} /> 已在歌单中的曲目不会重复添加；标记“仅本次”的曲目刷新后会从歌单移除。
+        </p>
+      </BottomSheet>
+
       {/* Details */}
-      <BottomSheet open={sheet === "details"} onOpenChange={(o) => setSheet(o ? "details" : null)} title="曲目详情">
+      <BottomSheet open={sheet === "details"} onOpenChange={closeSheetOnChange("details")} title="曲目详情">
         <div className="ty-detail-head">
           <TrackThumb track={current} size={72} />
           <div className="ty-detail-meta">
@@ -2443,7 +3393,7 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* Timer */}
-      <BottomSheet open={sheet === "timer"} onOpenChange={(o) => setSheet(o ? "timer" : null)} title="定时关闭" description={timerRemain !== null ? `剩余 ${formatTime(timerRemain)}` : "到时间后自动暂停播放"}>
+      <BottomSheet open={sheet === "timer"} onOpenChange={closeSheetOnChange("timer")} title="定时关闭" description={timerRemain !== null ? `剩余 ${formatTime(timerRemain)}` : "到时间后自动暂停播放"}>
         <div className="ty-option-grid">
           {TIMER_OPTIONS.map((m) => (
             <button
@@ -2466,7 +3416,7 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* Speed */}
-      <BottomSheet open={sheet === "speed"} onOpenChange={(o) => setSheet(o ? "speed" : null)} title="播放倍速" description="切换后保持当前进度与播放状态">
+      <BottomSheet open={sheet === "speed"} onOpenChange={closeSheetOnChange("speed")} title="播放倍速" description="切换后保持当前进度与播放状态">
         <div className="ty-speed-list">
           {SPEEDS.map((s) => (
             <button
@@ -2490,7 +3440,7 @@ export default function Prototype() {
       {/* Output */}
       <BottomSheet
         open={sheet === "output"}
-        onOpenChange={(o) => setSheet(o ? "output" : null)}
+        onOpenChange={closeSheetOnChange("output")}
         title="音频输出"
         description="先在系统设置配对蓝牙耳机或音箱；返回后自动刷新"
         snap={0.82}
@@ -2663,11 +3613,26 @@ export default function Prototype() {
       </BottomSheet>
 
       {/* Queue */}
-      <BottomSheet open={sheet === "queue"} onOpenChange={(o) => setSheet(o ? "queue" : null)} title="播放队列" description={`${tracks.length} 首 · ${PLAY_MODE_LABELS[playMode]}`}>
+      <BottomSheet open={sheet === "queue"} onOpenChange={closeSheetOnChange("queue")} title="播放队列" description={`${queueTracks.length} 首 · ${PLAY_MODE_LABELS[playMode]}`}>
+        {queue ? (
+          <div className="ty-queue-source">
+            <span className="ty-queue-source-label">
+              来源：<strong title={queueSourceLabel}>{queueSourceLabel}</strong>
+            </span>
+            <button
+              type="button"
+              className="ty-queue-source-back"
+              aria-label="返回全库播放"
+              onClick={returnToFullLibrary}
+            >
+              <ArrowUUpLeft size={14} weight="bold" /> 返回全库
+            </button>
+          </div>
+        ) : null}
         <div className="ty-list-shell ty-queue-shell">
           <MobileScroll className="ty-sheet-scroll">
             <ol className="ty-queue-list">
-              {tracks.map((t, i) => {
+              {queueTracks.map((t, i) => {
                 const active = t.id === current?.id;
                 return (
                   <li key={t.id}>
