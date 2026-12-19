@@ -3904,8 +3904,10 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
                 )}
               </button>
               <p className="ty-add-hint">
-                <Info size={14} /> 副本会保存在本机；再次选择同一目录会更新，原文件不会被修改。
-                {syncStorageAvailable === false ? " 当前环境无法长期保存，关闭页面后需重新导入。" : ""}
+                <Info size={14} />
+                {syncStorageAvailable === false
+                  ? " 当前环境无法长期保存，关闭页面后需重新导入。"
+                  : " 副本会保存在本机；再次选择同一目录会更新，原文件不会被修改。"}
               </p>
             </div>
           </div>

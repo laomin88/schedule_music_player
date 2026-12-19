@@ -101,12 +101,14 @@ export async function expectEvenColumns(items: Locator) {
 /**
  * Read the persisted sync-folder copies straight from IndexedDB. The upgrade
  * handler mirrors the app so a probe can never create a store-less database.
+ * Any open or read failure rejects instead of looking like an empty store, so
+ * a storage error can never be mistaken for "copies were removed".
  */
 async function readSyncStore(
   page: Page,
 ): Promise<{ count: number; savedAt: number }> {
   return page.evaluate(async () => {
-    const db = await new Promise<IDBDatabase | null>((resolve) => {
+    const db = await new Promise<IDBDatabase>((resolve, reject) => {
       const request = indexedDB.open("tingyu-sync-folder", 1);
       request.onupgradeneeded = () => {
         const upgraded = request.result;
@@ -115,16 +117,31 @@ async function readSyncStore(
         }
       };
       request.onsuccess = () => resolve(request.result);
-      request.onerror = () => resolve(null);
-      request.onblocked = () => resolve(null);
+      request.onerror = () =>
+        reject(request.error ?? new Error("同步文件夹数据库打开失败"));
+      request.onblocked = () => reject(new Error("同步文件夹数据库被阻塞"));
     });
-    if (!db) return { count: 0, savedAt: 0 };
     try {
-      const records = await new Promise<Array<{ savedAt?: number }>>((resolve) => {
+      const records = await new Promise<Array<{ savedAt?: number }>>((resolve, reject) => {
         const tx = db.transaction("files", "readonly");
         const request = tx.objectStore("files").getAll();
-        request.onsuccess = () => resolve((request.result ?? []) as Array<{ savedAt?: number }>);
-        request.onerror = () => resolve([]);
+        let value: Array<{ savedAt?: number }> | null = null;
+        request.onsuccess = () => {
+          value = Array.isArray(request.result)
+            ? (request.result as Array<{ savedAt?: number }>)
+            : null;
+        };
+        request.onerror = () => {
+          value = null;
+        };
+        tx.oncomplete = () => {
+          if (value === null) reject(new Error("同步文件夹读取失败"));
+          else resolve(value);
+        };
+        tx.onerror = () =>
+          reject(new Error("同步文件夹读取失败", { cause: tx.error }));
+        tx.onabort = () =>
+          reject(new Error("同步文件夹读取已中止", { cause: tx.error }));
       });
       return {
         count: records.length,

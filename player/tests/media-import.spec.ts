@@ -5,6 +5,7 @@ import {
   expectEvenColumns,
   installRemovedApiGuard,
   openLibrary,
+  readSyncRecordCount,
   seekProgress,
   switchDevice,
 } from "./player-helpers";
@@ -120,6 +121,53 @@ test("持久化不可用时，普通本地文件仍可导入并播放", async ({
   const video = page.locator("video.ty-shared-media");
   await ensurePlaying(page);
   await expect.poll(() => video.evaluate((el) => el.currentTime)).toBeGreaterThan(0);
+});
+
+test("同步文件夹数据库可打开但读取失败时只提示降级，本地导入仍可用", async ({ page }) => {
+  test.setTimeout(60_000);
+  // 只破坏同步文件夹副本库的读取：数据库本身能打开、写入不受影响，
+  // 但 files 的 getAll 会让事务中止。
+  await page.addInitScript(() => {
+    const originalGetAll = IDBObjectStore.prototype.getAll;
+    IDBObjectStore.prototype.getAll = function (this: IDBObjectStore, ...args: unknown[]) {
+      const request = (
+        originalGetAll as unknown as (...a: unknown[]) => IDBRequest
+      ).apply(this, args);
+      if (this.name === "files" && this.transaction.db.name === "tingyu-sync-folder") {
+        this.transaction.abort();
+      }
+      return request;
+    } as typeof IDBObjectStore.prototype.getAll;
+  });
+  await page.goto("/");
+
+  // 读取失败不能被当成空库：降级提示出现且不再宣称副本会保存在本机。
+  const library = await openLibrary(page);
+  await library.locator(".ty-source-card", { hasText: "本地文件" }).click();
+  const addDialog = page.getByRole("dialog", { name: "添加音视频" });
+  await expect(addDialog).toBeVisible();
+  const degradedHint = addDialog.locator(".ty-add-hint", { hasText: "当前环境无法长期保存" });
+  await expect(degradedHint).toBeVisible();
+  await expect(degradedHint).not.toContainText("副本会保存在本机");
+
+  // 测试辅助同样必须把读取错误暴露出来，而不是误判为副本已被清空。
+  await expect(readSyncRecordCount(page)).rejects.toThrow(/同步文件夹/);
+
+  // 持久化降级不影响普通本地文件的会话内导入与播放。
+  await page.getByTestId("local-file-input").setInputFiles(mediaFile("tide.m4a"));
+  await expect(page.getByTestId("track-title")).toHaveText("tide");
+  const video = page.locator("video.ty-shared-media");
+  await ensurePlaying(page);
+  await expect.poll(() => video.evaluate((el) => el.currentTime)).toBeGreaterThan(0);
+
+  // 重新挂载后仍按读取失败处理，提示保持降级且无矛盾。
+  await page.reload();
+  const reloadedLibrary = await openLibrary(page);
+  await reloadedLibrary.locator(".ty-source-card", { hasText: "本地文件" }).click();
+  const reloadedDialog = page.getByRole("dialog", { name: "添加音视频" });
+  const reloadedHint = reloadedDialog.locator(".ty-add-hint", { hasText: "当前环境无法长期保存" });
+  await expect(reloadedHint).toBeVisible();
+  await expect(reloadedHint).not.toContainText("副本会保存在本机");
 });
 
 test("空库无预置媒体，添加后可播放和拖动，移除最后一首后恢复空库", async ({ page }) => {

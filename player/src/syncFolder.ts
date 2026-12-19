@@ -44,24 +44,28 @@ export function isSyncVideoFile(name: string, type: string): boolean {
 }
 
 function openDb(): Promise<IDBDatabase | null> {
-  if (typeof indexedDB === "undefined") return Promise.resolve(null);
   return new Promise((resolve) => {
-    let request: IDBOpenDBRequest;
+    // Even probing the global and opening the database can throw in hardened
+    // or partially-disabled browser environments; every failure means
+    // "storage unavailable".
     try {
-      request = indexedDB.open(DB_NAME, DB_VERSION);
+      if (typeof indexedDB === "undefined") {
+        resolve(null);
+        return;
+      }
+      const request = indexedDB.open(DB_NAME, DB_VERSION);
+      request.onupgradeneeded = () => {
+        const db = request.result;
+        if (!db.objectStoreNames.contains(STORE_NAME)) {
+          db.createObjectStore(STORE_NAME, { keyPath: "path" });
+        }
+      };
+      request.onsuccess = () => resolve(request.result);
+      request.onerror = () => resolve(null);
+      request.onblocked = () => resolve(null);
     } catch {
       resolve(null);
-      return;
     }
-    request.onupgradeneeded = () => {
-      const db = request.result;
-      if (!db.objectStoreNames.contains(STORE_NAME)) {
-        db.createObjectStore(STORE_NAME, { keyPath: "path" });
-      }
-    };
-    request.onsuccess = () => resolve(request.result);
-    request.onerror = () => resolve(null);
-    request.onblocked = () => resolve(null);
   });
 }
 
@@ -160,17 +164,29 @@ export async function loadSyncFolderFiles(): Promise<SyncFolderRecord[] | null> 
   const db = await openDb();
   if (!db) return null;
   try {
-    return await new Promise<SyncFolderRecord[]>((resolve) => {
+    return await new Promise<SyncFolderRecord[] | null>((resolve) => {
       const tx = db.transaction(STORE_NAME, "readonly");
       const store = tx.objectStore(STORE_NAME);
       const request = store.getAll();
-      request.onsuccess = () =>
-        resolve(Array.isArray(request.result) ? (request.result as SyncFolderRecord[]) : []);
-      request.onerror = () => resolve([]);
-      tx.onabort = () => resolve([]);
+      // Only a successful read of an (possibly empty) store is a real result.
+      // A failed request, an aborted/failed transaction, or a non-array result
+      // all mean the read failed, which the caller must not confuse with an
+      // emptied store.
+      let records: SyncFolderRecord[] | null = null;
+      request.onsuccess = () => {
+        records = Array.isArray(request.result)
+          ? (request.result as SyncFolderRecord[])
+          : null;
+      };
+      request.onerror = () => {
+        records = null;
+      };
+      tx.oncomplete = () => resolve(records);
+      tx.onerror = () => resolve(null);
+      tx.onabort = () => resolve(null);
     });
   } catch {
-    return [];
+    return null;
   } finally {
     db.close();
   }
