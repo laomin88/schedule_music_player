@@ -1,289 +1,326 @@
 import { expect, test, type Page } from "@playwright/test";
 
-type BleInitOptions = {
-  supported?: boolean;
-  deviceName?: string;
-  reject?: "cancel" | "security" | null;
-  connectFail?: boolean;
-};
-
-type MediaInitOptions = {
-  selectReject?: "denied" | null;
-};
-
-async function installBleMock(page: Page, options: BleInitOptions = {}) {
-  await page.addInitScript((opts: BleInitOptions) => {
-    const w = window as unknown as Record<string, any>;
-    const state = {
-      requestCount: 0,
-      connectCount: 0,
-      disconnectCount: 0,
-      reject: opts.reject ?? null,
-      connectFail: opts.connectFail ?? false,
-      deviceName: opts.deviceName ?? "Mock Pixel Buds",
-    };
-
-    const makeDevice = (name: string) => {
-      const device = new EventTarget() as any;
-      const gatt = new EventTarget() as any;
-      device.id = "mock-ble-device-1";
-      device.name = name;
-      device.gatt = gatt;
-      gatt.connected = false;
-      gatt.connect = async () => {
-        state.connectCount += 1;
-        await new Promise((resolve) => setTimeout(resolve, 20));
-        if (state.connectFail) throw new Error("GATT connect failed");
-        gatt.connected = true;
-        device.gatt.connected = true;
-        return gatt;
-      };
-      gatt.disconnect = () => {
-        state.disconnectCount += 1;
-        gatt.connected = false;
-        device.gatt.connected = false;
-        device.dispatchEvent(new Event("gattserverdisconnected"));
-      };
-      return device;
-    };
-
-    let device = makeDevice(state.deviceName);
-    w.__bleMock = {
-      state,
-      getDevice: () => device,
-      emitUnexpectedDisconnect: () =>
-        device.dispatchEvent(new Event("gattserverdisconnected")),
-      setConnectFail: (value: boolean) => {
-        state.connectFail = value;
-      },
-    };
-
-    if (opts.supported === false) {
-      Object.defineProperty(Navigator.prototype, "bluetooth", {
-        configurable: true,
-        get: () => undefined,
-      });
-      return;
-    }
-
-    Object.defineProperty(navigator, "bluetooth", {
-      configurable: true,
-      value: {
-        requestDevice: async () => {
-          state.requestCount += 1;
-          if (state.reject === "cancel") {
-            throw new DOMException("User cancelled the requestDevice chooser", "NotFoundError");
-          }
-          if (state.reject === "security") {
-            throw new DOMException("Bluetooth permission denied", "SecurityError");
-          }
-          device = makeDevice(state.deviceName);
-          return device;
-        },
-        getAvailability: async () => true,
-        addEventListener: () => undefined,
-        removeEventListener: () => undefined,
-      },
-    });
-  }, options);
+type BleMode = "connect" | "cancel" | "deny";
+type SelectMode = "grant" | "deny" | "cancel";
+type OutputSpec = { deviceId: string; kind: "audiooutput"; label: string; groupId: string };
+type MockCalls = { requestDevice: number; acceptAllDevices: boolean[]; gattConnect: number; setSinkId: string[]; selectAudioOutput: number; pause: number };
+interface MockController {
+  bleMode: BleMode; failNextConnect: boolean; selectMode: SelectMode; selectDeviceId: string; failSinkId: string | null;
+  outputs: OutputSpec[]; calls: MockCalls; dropBle: () => boolean; removeOutput: (id: string) => void;
 }
+declare global { interface Window { __btMock: MockController } }
 
-async function installMediaMock(page: Page, options: MediaInitOptions = {}) {
-  await page.addInitScript((opts: MediaInitOptions) => {
-    const w = window as unknown as Record<string, any>;
-    const target = new EventTarget();
-    const makeDevices = () => [
-      { deviceId: "speaker-a", kind: "audiooutput", label: "Mock Speaker A", groupId: "group-a" },
-      { deviceId: "speaker-a", kind: "audiooutput", label: "Mock Speaker A", groupId: "group-a" },
-      { deviceId: "speaker-b", kind: "audiooutput", label: "Mock Headphones B", groupId: "group-b" },
-      { deviceId: "video-1", kind: "videoinput", label: "Mock Camera", groupId: "group-c" },
-    ];
-
-    const state = {
-      devices: makeDevices(),
-      enumerateCount: 0,
-      selectCount: 0,
-      selectReject: opts.selectReject ?? null,
-      sinkCalls: [] as Array<{ id: string | null; element: string }>,
-    };
-
-    w.__mediaMock = {
-      state,
-      setDevices: (devices: any[]) => {
-        state.devices = devices;
-      },
-      emitDeviceChange: () => target.dispatchEvent(new Event("devicechange")),
-      sinkCalls: () => state.sinkCalls.slice(),
-    };
-
-    Object.defineProperty(navigator, "mediaDevices", {
-      configurable: true,
-      value: target,
-    });
-    target.enumerateDevices = async () => {
-      state.enumerateCount += 1;
-      return state.devices.map((device) => ({ ...device }));
-    };
-    target.selectAudioOutput = async () => {
-      state.selectCount += 1;
-      if (state.selectReject === "denied") {
-        throw new DOMException("Permission denied", "NotAllowedError");
+/** 仅在浏览器内模拟 Web Bluetooth GATT 与音频输出，不接触真实硬件。 */
+function installMocks(options: { bluetooth?: boolean }) {
+  let lastDevice: MockDevice | null = null;
+  let mediaDevices: EventTarget & { enumerateDevices: () => Promise<MediaDeviceInfo[]>; selectAudioOutput: () => Promise<MediaDeviceInfo> };
+  const calls: MockCalls = { requestDevice: 0, acceptAllDevices: [], gattConnect: 0, setSinkId: [], selectAudioOutput: 0, pause: 0 };
+  const ctl: MockController = {
+    bleMode: "connect", failNextConnect: false, selectMode: "grant", selectDeviceId: "spk-b", failSinkId: null,
+    calls,
+    outputs: [
+      { deviceId: "default", kind: "audiooutput", label: "系统默认", groupId: "g" },
+      { deviceId: "spk-a", kind: "audiooutput", label: "客厅音箱", groupId: "g" },
+      { deviceId: "spk-a", kind: "audiooutput", label: "客厅音箱", groupId: "g" },
+      { deviceId: "spk-b", kind: "audiooutput", label: "蓝牙耳机", groupId: "g" },
+    ],
+    dropBle() {
+      if (!lastDevice) return false;
+      lastDevice.gatt.connected = false;
+      lastDevice.dispatchEvent(new Event("gattserverdisconnected"));
+      return true;
+    },
+    removeOutput(id) {
+      ctl.outputs = ctl.outputs.filter((device) => device.deviceId !== id);
+      mediaDevices.dispatchEvent(new Event("devicechange"));
+    },
+  };
+  class MockGatt {
+    connected = false;
+    device: EventTarget;
+    constructor(device: EventTarget) { this.device = device; }
+    async connect() {
+      calls.gattConnect += 1;
+      if (ctl.failNextConnect) {
+        ctl.failNextConnect = false;
+        throw new DOMException("mock connect failure", "NetworkError");
       }
-      const selected = {
-        deviceId: "picker-output",
-        kind: "audiooutput",
-        label: "Picker Selected Speaker",
-        groupId: "picker-group",
-      };
-      state.devices = [
-        ...state.devices.filter((d) => d.deviceId !== selected.deviceId),
-        selected,
-      ];
-      return selected;
-    };
-    target.addEventListener("devicechange", () => undefined);
-    target.removeEventListener = () => undefined;
-
-    if (HTMLMediaElement.prototype.setSinkId) {
-      Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
-        configurable: true,
-        value: async function setSinkId(this: HTMLMediaElement, sinkId: string) {
-          state.sinkCalls.push({ id: sinkId, element: this.tagName });
-          (this as any).__mockSinkId = sinkId;
-        },
-      });
+      this.connected = true;
+      return this;
     }
-  }, options);
-}
-
-async function openOutputPanel(page: Page) {
-  await page.goto("/");
-  const entry = page
-    .locator(".ty-secondary-btn")
-    .filter({ hasText: /音频输出|蓝牙/ })
-    .first();
-  await expect(entry).toBeVisible();
-  await entry.click();
-
-  const sheet = page.locator('[data-testid="bottom-sheet"]').filter({
-    hasText: "音频输出",
-  }).last();
-  await expect(sheet).toBeVisible();
-  return sheet;
-}
-
-async function closeOutputPanel(page: Page, sheet: ReturnType<typeof page.locator>) {
-  const close = sheet.locator('button[aria-label="关闭"], button[aria-label*="关闭"]').first();
-  if (await close.count()) {
-    await close.click();
-  } else {
-    await page.keyboard.press("Escape");
+    disconnect() {
+      this.connected = false;
+      this.device.dispatchEvent(new Event("gattserverdisconnected"));
+    }
   }
-  await expect(sheet).toBeHidden();
+  class MockDevice extends EventTarget {
+    id = `mock-${Math.random().toString(36).slice(2)}`;
+    name: string;
+    gatt: MockGatt;
+    constructor(name: string) { super(); this.name = name; this.gatt = new MockGatt(this); }
+  }
+  Object.defineProperty(navigator, "bluetooth", {
+    configurable: true,
+    value: options.bluetooth === false ? undefined : {
+      async requestDevice(requestOptions: { acceptAllDevices?: boolean }) {
+        calls.requestDevice += 1;
+        calls.acceptAllDevices.push(requestOptions.acceptAllDevices === true);
+        if (ctl.bleMode === "cancel") throw new DOMException("mock cancel", "NotFoundError");
+        if (ctl.bleMode === "deny") throw new DOMException("mock deny", "SecurityError");
+        lastDevice = new MockDevice("演示蓝牙音箱");
+        return lastDevice;
+      },
+    },
+  });
+  mediaDevices = Object.assign(new EventTarget(), {
+    enumerateDevices: async () => ctl.outputs.map((device) => ({ ...device, toJSON: () => device }) as unknown as MediaDeviceInfo),
+    selectAudioOutput: async () => {
+      calls.selectAudioOutput += 1;
+      if (ctl.selectMode === "deny") throw new DOMException("mock denied", "NotAllowedError");
+      if (ctl.selectMode === "cancel") throw new DOMException("mock abort", "AbortError");
+      const device = ctl.outputs.find((item) => item.deviceId === ctl.selectDeviceId);
+      if (!device) throw new DOMException("mock missing", "NotFoundError");
+      return { ...device, toJSON: () => device } as unknown as MediaDeviceInfo;
+    },
+  });
+  Object.defineProperty(navigator, "mediaDevices", { configurable: true, value: mediaDevices });
+  const sinks = new WeakMap<HTMLMediaElement, string>();
+  Object.defineProperty(HTMLMediaElement.prototype, "setSinkId", {
+    configurable: true,
+    value: async function (this: HTMLMediaElement, sinkId: string) {
+      calls.setSinkId.push(sinkId);
+      await Promise.resolve();
+      if (ctl.failSinkId !== null && ctl.failSinkId === sinkId) throw new DOMException("mock sink failure", "NotSupportedError");
+      sinks.set(this, sinkId);
+    },
+  });
+  Object.defineProperty(HTMLMediaElement.prototype, "sinkId", {
+    configurable: true,
+    get(this: HTMLMediaElement) { return sinks.get(this) ?? ""; },
+  });
+  // 记录应用在设备掉线时的暂停动作，用于验证不会自动恢复外放。
+  const nativePause = HTMLMediaElement.prototype.pause;
+  Object.defineProperty(HTMLMediaElement.prototype, "pause", {
+    configurable: true,
+    value: function (this: HTMLMediaElement) {
+      calls.pause += 1;
+      return nativePause.call(this);
+    },
+  });
+  window.__btMock = ctl;
 }
 
-test.describe("Bluetooth discovery and connection", () => {
-  test("discovers, connects, persists, and handles active and unexpected disconnect with retry", async ({ page }) => {
-    await installBleMock(page, { deviceName: "Mock Pixel Buds" });
-    const sheet = await openOutputPanel(page);
+const outputButton = (page: Page) => page.locator('button[aria-label="音频输出与蓝牙设备"]');
+const sheet = (page: Page) => page.getByTestId("bottom-sheet");
+const activeOutput = (page: Page) => page.locator(".ty-output-rows .ty-speed-row.is-active");
+const sinkId = (page: Page) => page.evaluate(() => (document.querySelector("video") as (HTMLVideoElement & { sinkId?: string }) | null)?.sinkId ?? "");
 
-    await sheet.locator(".ty-ble-connect").click();
-    await expect(sheet.locator(".ty-ble-state.is-connected")).toBeVisible();
-    await expect(sheet.locator(".ty-ble-name")).toHaveText("Mock Pixel Buds");
-    await expect(sheet.locator(".ty-ble-tag", { hasText: /已连接/ })).toBeVisible();
-
-    const mock = await page.evaluate(() => (window as any).__bleMock.state);
-    expect(mock.requestCount).toBe(1);
-    expect(mock.connectCount).toBe(1);
-
-    await closeOutputPanel(page, sheet);
-    const reopened = await openOutputPanel(page);
-    await expect(reopened.locator(".ty-ble-state.is-connected")).toBeVisible();
-    await expect(reopened.locator(".ty-ble-name")).toHaveText("Mock Pixel Buds");
-
-    await reopened.locator(".ty-ble-actions .ty-ble-retry", { hasText: /断开/ }).click();
-    await expect(reopened.locator(".ty-ble-state.is-disconnected")).toBeVisible();
-    await expect(reopened.locator(".ty-ble-name")).toHaveText("Mock Pixel Buds");
-
-    await reopened.locator(".ty-ble-actions .ty-ble-retry", { hasText: /重试/ }).click();
-    await expect(reopened.locator(".ty-ble-state.is-connected")).toBeVisible();
-
-    await page.evaluate(() => (window as any).__bleMock.emitUnexpectedDisconnect());
-    await expect(reopened.locator(".ty-ble-state.is-disconnected")).toBeVisible();
-
-    await reopened.locator(".ty-ble-actions .ty-ble-retry", { hasText: /重试/ }).click();
-    await expect(reopened.locator(".ty-ble-state.is-connected")).toBeVisible();
-
-    const finalState = await page.evaluate(() => (window as any).__bleMock.state);
-    expect(finalState.connectCount).toBeGreaterThanOrEqual(3);
-  });
-
-  test("shows cancellation and permission rejection without a connected state", async ({ page }) => {
-    await installBleMock(page, { reject: "cancel" });
-    const sheet = await openOutputPanel(page);
-
-    await sheet.locator(".ty-ble-connect").click();
-    await expect(sheet.locator(".ty-ble-message")).toBeVisible();
-    await expect(sheet.locator(".ty-ble-state.is-connected")).toHaveCount(0);
-
-    await installBleMock?.(page, { reject: "security" });
-  });
-
-  test("reports unsupported Web Bluetooth with system Bluetooth guidance", async ({ page }) => {
-    await installBleMock(page, { supported: false });
-    const sheet = await openOutputPanel(page);
-
-    await expect(sheet.locator(".ty-ble-help")).toContainText(/系统设置|蓝牙/);
-    await sheet.locator(".ty-ble-connect").click();
-    await expect(sheet.locator(".ty-ble-state.is-connected")).toHaveCount(0);
-  });
+async function launch(page: Page, bluetooth = true) {
+  await page.addInitScript(installMocks, { bluetooth });
+  await page.goto("/");
+  await expect(outputButton(page)).toBeVisible();
+}
+async function openOutputSheet(page: Page) {
+  await outputButton(page).click();
+  await expect(sheet(page)).toBeVisible();
+}
+async function closeOutputSheet(page: Page) {
+  await page.keyboard.press("Escape");
+  await expect(sheet(page)).toBeHidden();
+}
+const playbackTime = (page: Page) => page.evaluate(() => {
+  const video = document.querySelector("video");
+  return video ? video.currentTime : Number.NaN;
 });
 
-test.describe("Audio output devices", () => {
-  test("deduplicates enumerated devices and keeps system default as empty id", async ({ page }) => {
-    await installMediaMock(page);
-    const sheet = await openOutputPanel(page);
+/**
+ * 播放进度不依赖首帧具体秒数：始终给媒体元素装上合成播放头并派发
+ * timeupdate，让进度仍可被应用读取和渲染（不依赖真实解码或 seek）。
+ */
+async function setPlaybackPosition(page: Page, seconds: number) {
+  await page.evaluate((target) => {
+    const video = document.querySelector("video") as HTMLVideoElement | null;
+    if (!video) throw new Error("media element missing");
+    if (!Object.prototype.hasOwnProperty.call(video, "currentTime")) {
+      let value = video.readyState >= 1 && Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      Object.defineProperty(video, "currentTime", {
+        configurable: true,
+        get: () => value,
+        set: (next: number) => {
+          value = next;
+          video.dispatchEvent(new Event("timeupdate"));
+        },
+      });
+    }
+    video.currentTime = target;
+  }, seconds);
+  await expect.poll(async () => Math.abs((await playbackTime(page)) - seconds) < 0.01, { timeout: 5_000 }).toBe(true);
+}
 
-    const rows = sheet.locator(".ty-output-rows .ty-speed-row");
-    await expect(rows).toHaveCount(3);
-    await expect(rows.nth(1)).toContainText("Mock Speaker A");
-    await expect(rows.nth(2)).toContainText("Mock Headphones B");
-    await expect(sheet.locator(".ty-output-rows .ty-speed-row.is-active")).toHaveCount(1);
-    await expect(sheet.locator(".ty-output-rows .ty-speed-row.is-active")).toContainText(/系统默认/);
+test("BLE 生命周期：失败重试、重开保留、掉线重连、主动断开与选择拒绝", async ({ page }) => {
+  await launch(page);
+  await openOutputSheet(page);
+  await page.evaluate(() => { window.__btMock.failNextConnect = true; });
+  await page.locator(".ty-ble-connect").click();
+  await expect(page.locator(".ty-ble-message")).toContainText("连接失败");
+  await page.locator(".ty-ble-retry").click();
+  await expect(page.locator(".ty-ble-state.is-connected")).toContainText("演示蓝牙音箱");
+  await closeOutputSheet(page);
+  await openOutputSheet(page);
+  await expect(page.locator(".ty-ble-state.is-connected")).toContainText("演示蓝牙音箱");
+  await expect(activeOutput(page)).toContainText("系统默认");
+  expect(await sinkId(page)).toBe("");
+  await page.evaluate(() => window.__btMock.dropBle());
+  await expect(page.locator(".ty-ble-state.is-disconnected")).toContainText("演示蓝牙音箱");
+  await page.locator(".ty-ble-retry").click();
+  await expect(page.locator(".ty-ble-state.is-connected")).toContainText("演示蓝牙音箱");
+  await page.locator(".ty-ble-retry").click();
+  await expect(page.locator(".ty-ble-state.is-disconnected")).toContainText("演示蓝牙音箱");
+  await page.evaluate(() => { window.__btMock.bleMode = "cancel"; });
+  await page.locator(".ty-ble-connect").click();
+  await expect(page.locator(".ty-ble-message")).toContainText("已取消选择");
+  await page.evaluate(() => { window.__btMock.bleMode = "deny"; });
+  await page.locator(".ty-ble-connect").click();
+  await expect(page.locator(".ty-ble-message")).toContainText(/安全上下文|权限/);
+  const calls = await page.evaluate(() => window.__btMock.calls);
+  expect(calls.requestDevice).toBe(3);
+  expect(calls.acceptAllDevices).toEqual([true, true, true]);
+  expect(calls.gattConnect).toBe(3);
+  expect(calls.setSinkId).toEqual([]);
+  expect(calls.selectAudioOutput).toBe(0);
+});
 
-    await rows.nth(1).click();
-    await expect(rows.nth(1)).toHaveClass(/is-active/);
-    const calls = await page.evaluate(() => (window as any).__mediaMock.sinkCalls());
-    expect(calls).toEqual(expect.arrayContaining([expect.objectContaining({ id: "speaker-a" })]));
+test("无 Web Bluetooth 时引导到系统蓝牙配对", async ({ page }) => {
+  await launch(page, false);
+  await openOutputSheet(page);
+  await expect(page.locator(".ty-ble-help")).toContainText("系统蓝牙设置中配对设备");
+  await expect(page.locator(".ty-ble-connect")).toHaveCount(0);
+  await expect(page.locator(".ty-ble-retry")).toHaveCount(0);
+});
 
-    await sheet.locator(".ty-output-rows .ty-speed-row", { hasText: /系统默认/ }).click();
-    const defaultCalls = await page.evaluate(() => (window as any).__mediaMock.sinkCalls());
-    expect(defaultCalls).toEqual(expect.arrayContaining([expect.objectContaining({ id: "" })]));
+test("首帧暂停、输出枚举去重、选择器授权且切换保留进度与模式", async ({ page }) => {
+  await launch(page);
+  await expect.poll(() => page.evaluate(() => Boolean(document.querySelector("video")?.paused)), { timeout: 10_000 }).toBe(true);
+  await expect(page.getByTestId("play-toggle")).toHaveAttribute("aria-label", "播放");
+  await openOutputSheet(page);
+  const rows = page.locator(".ty-output-rows .ty-speed-row");
+  await expect(rows).toHaveCount(3);
+  await expect(activeOutput(page)).toContainText("系统默认");
+  await expect(rows.filter({ hasText: "客厅音箱" })).toHaveCount(1);
+  await expect(rows.filter({ hasText: "蓝牙耳机" })).toHaveCount(1);
+  await closeOutputSheet(page);
+  const modeButton = page.locator('button[aria-label*="点击切换播放模式"]');
+  const modeBefore = (await modeButton.getAttribute("aria-label")) ?? "";
+  await modeButton.click();
+  await expect(modeButton).not.toHaveAttribute("aria-label", modeBefore);
+  const modeAfter = (await modeButton.getAttribute("aria-label")) ?? "";
+  expect(modeAfter).not.toBe(modeBefore);
+  await setPlaybackPosition(page, 41.5);
+  await expect(page.locator(".ty-time-current")).toHaveText("00:41");
+  await openOutputSheet(page);
+  await page.evaluate(() => { window.__btMock.selectMode = "grant"; window.__btMock.selectDeviceId = "spk-b"; });
+  await page.locator(".ty-output-pick").click();
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
+  await closeOutputSheet(page);
+  await expect(modeButton).toHaveAttribute("aria-label", modeAfter);
+  await expect.poll(async () => Math.abs((await playbackTime(page)) - 41.5), { timeout: 5_000 }).toBeLessThan(1);
+  await expect(page.locator(".ty-time-current")).toHaveText("00:41");
+});
+
+test("延时补刷新不吞掉新的切换错误，主动刷新才清除", async ({ page }) => {
+  await launch(page);
+  await openOutputSheet(page);
+  // 选择器返回列表中尚不存在的新设备，才会安排 600ms 补刷新。
+  await page.evaluate(() => {
+    window.__btMock.outputs.push({ deviceId: "spk-new", kind: "audiooutput", label: "新蓝牙音箱", groupId: "g" });
+    window.__btMock.selectMode = "grant";
+    window.__btMock.selectDeviceId = "spk-new";
   });
+  await page.locator(".ty-output-pick").click();
+  await expect(activeOutput(page)).toContainText("新蓝牙音箱");
+  // 补刷新前快速切换失败，错误提示必须保留到延时刷新之后。
+  await page.evaluate(() => { window.__btMock.failSinkId = "spk-a"; });
+  await page.locator(".ty-output-rows .ty-speed-row", { hasText: "客厅音箱" }).click();
+  await expect(page.locator(".ty-sheet-note")).toContainText("切换失败");
+  await page.waitForTimeout(1_000);
+  await expect(page.locator(".ty-sheet-note")).toContainText("切换失败");
+  await expect(activeOutput(page)).toContainText("新蓝牙音箱");
+  // 主动刷新成功后清除旧的操作错误。
+  await page.locator('button[aria-label="刷新音频输出设备"]').click();
+  await expect(page.locator(".ty-sheet-note")).toHaveCount(0);
+  await expect(activeOutput(page)).toContainText("新蓝牙音箱");
+});
 
-  test("handles picker authorization and rejection without selecting a device", async ({ page }) => {
-    await installMediaMock(page);
-    const sheet = await openOutputPanel(page);
+test("选择器拒绝与切换失败不误勾选，设备消失不自动外放", async ({ page }) => {
+  await launch(page);
+  await openOutputSheet(page);
+  await page.evaluate(() => { window.__btMock.selectMode = "grant"; window.__btMock.selectDeviceId = "spk-b"; });
+  await page.locator(".ty-output-pick").click();
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
+  await page.evaluate(() => { window.__btMock.failSinkId = "spk-a"; });
+  await page.locator(".ty-output-rows .ty-speed-row", { hasText: "客厅音箱" }).click();
+  await expect(page.locator(".ty-sheet-note")).toContainText("切换失败");
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
 
-    await sheet.locator(".ty-output-pick").click();
-    await expect(sheet.locator(".ty-speed-row.is-active", { hasText: "Picker Selected Speaker" })).toBeVisible();
+  // failSinkId 不再命中默认空串：实际点击“系统默认输出”应成功切回默认。
+  await page.locator(".ty-output-rows .ty-speed-row", { hasText: "系统默认输出" }).click();
+  await expect(activeOutput(page)).toContainText("系统默认输出");
+  expect(await sinkId(page)).toBe("");
+  expect(await page.evaluate(() => window.__btMock.calls.setSinkId)).toContain("");
 
-    await installMediaMock?.(page, { selectReject: "denied" });
+  // 重新选中蓝牙耳机，再验证选择器拒绝不会改动当前勾选。
+  await page.evaluate(() => { window.__btMock.selectMode = "grant"; window.__btMock.selectDeviceId = "spk-b"; });
+  await page.locator(".ty-output-pick").click();
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
+  await page.evaluate(() => { window.__btMock.selectMode = "deny"; });
+  await page.locator(".ty-output-pick").click();
+  await expect(page.locator(".ty-sheet-note")).toContainText("未授权选择输出设备");
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
+
+  const rows = page.locator(".ty-output-rows .ty-speed-row");
+  const beforeFirstRemoval = await page.evaluate(() => ({ pauses: window.__btMock.calls.pause, sinks: window.__btMock.calls.setSinkId.length }));
+
+  // 先移除未选中的 spk-a：不应暂停，也不应改动当前输出。
+  await page.evaluate(() => window.__btMock.removeOutput("spk-a"));
+  await expect(rows.filter({ hasText: "客厅音箱" })).toHaveCount(0);
+  await expect(activeOutput(page)).toContainText("蓝牙耳机");
+  expect(await sinkId(page)).toBe("spk-b");
+  const afterFirstRemoval = await page.evaluate(() => ({ pauses: window.__btMock.calls.pause, sinks: window.__btMock.calls.setSinkId.length }));
+  expect(afterFirstRemoval.pauses).toBe(beforeFirstRemoval.pauses);
+  expect(afterFirstRemoval.sinks).toBe(beforeFirstRemoval.sinks);
+
+  // 再移除最后一项 spk-b：应用暂停，但保留原非默认选择，绝不自动切回外放。
+  await page.evaluate(() => window.__btMock.removeOutput("spk-b"));
+  await expect(page.locator(".ty-sheet-note")).toContainText("所选输出设备已断开", { timeout: 8_000 });
+  await expect(page.locator(".ty-sheet-note")).toContainText("已暂停播放");
+  await expect(rows.filter({ hasText: "蓝牙耳机" })).toHaveCount(0);
+  await expect(activeOutput(page)).toHaveCount(0);
+  expect(await sinkId(page)).toBe("spk-b");
+  const afterLastRemoval = await page.evaluate(() => ({ pauses: window.__btMock.calls.pause, sinks: window.__btMock.calls.setSinkId.length }));
+  expect(afterLastRemoval.pauses).toBeGreaterThan(afterFirstRemoval.pauses);
+  expect(afterLastRemoval.sinks).toBe(afterFirstRemoval.sinks);
+});
+
+test("communications 作为独立输出可选，主动刷新后仍保持", async ({ page }) => {
+  await launch(page);
+  await openOutputSheet(page);
+  await page.evaluate(() => {
+    window.__btMock.outputs.push({ deviceId: "communications", kind: "audiooutput", label: "通讯默认", groupId: "g" });
+    window.__btMock.selectMode = "grant";
+    window.__btMock.selectDeviceId = "communications";
   });
-
-  test("refreshes when media device changes", async ({ page }) => {
-    await installMediaMock(page);
-    const sheet = await openOutputPanel(page);
-    await expect(sheet.locator(".ty-speed-row", { hasText: "Mock Headphones B" })).toBeVisible();
-
-    await page.evaluate(() => {
-      (window as any).__mediaMock.setDevices([
-        { deviceId: "new-speaker", kind: "audiooutput", label: "New Speaker", groupId: "new" },
-      ]);
-      (window as any).__mediaMock.emitDeviceChange();
-    });
-
-    await expect(sheet.locator(".ty-speed-row", { hasText: "New Speaker" })).toBeVisible();
-    await expect(sheet.locator(".ty-speed-row", { hasText: "Mock Headphones B" })).toHaveCount(0);
-  });
+  await page.locator('button[aria-label="刷新音频输出设备"]').click();
+  await page.locator(".ty-output-pick").click();
+  await expect(activeOutput(page)).toContainText("通讯默认");
+  await expect(activeOutput(page)).toHaveAttribute("aria-pressed", "true");
+  expect(await sinkId(page)).toBe("communications");
+  await page.locator('button[aria-label="刷新音频输出设备"]').click();
+  await expect(activeOutput(page)).toHaveAttribute("aria-pressed", "true");
+  await expect(activeOutput(page)).toContainText("通讯默认");
+  expect(await sinkId(page)).toBe("communications");
 });
