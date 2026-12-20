@@ -73,6 +73,11 @@ function rendererFor(fake, address = '127.0.0.1') {
   };
 }
 
+const secondsOf = value => {
+  const parts = String(value).split(':').map(Number);
+  return parts.length === 3 ? parts[0] * 3600 + parts[1] * 60 + parts[2] : 0;
+};
+
 async function waitFor(check, timeout = 2000) {
   const end = Date.now() + timeout;
   while (Date.now() < end) {
@@ -98,7 +103,16 @@ async function fakeDevice(t, options = {}) {
     stoppedResumeAfterPolls: options.stoppedResumeAfterPolls ?? 0,
     stoppedPolls: 0,
     pauseFirstPoll: options.pauseFirstPoll ?? false,
+    // A renderer can briefly report STOPPED while it switches input.
+    stopFirstPoll: options.stopFirstPoll ?? false,
     firstPollDone: false,
+    // Lose GetPositionInfo after a few reads following a NAS resume, which
+    // simulates a device that stops exposing progress mid-confirmation.
+    positionLossAfter: options.positionLossAfter ?? 0,
+    resumePositionReads: 0,
+    // The track reaches its end after this many reads following a NAS resume,
+    // before a frozen resume would be judged ignored.
+    finishAfterResumeReads: options.finishAfterResumeReads ?? 0,
     // A renderer that acknowledges Play with 200 but keeps the current track
     // paused ('same-uri') or never plays again (true).
     ignoreResume: options.ignoreResume ?? false,
@@ -117,7 +131,19 @@ async function fakeDevice(t, options = {}) {
     seekUpdatesPosition: options.seekUpdatesPosition ?? false,
     relTime: options.relTime ?? '00:00:00',
     trackDuration: options.trackDuration ?? '00:00:00',
-    trackUri: options.trackUri ?? '',
+    // Real renderers usually report the URI they are playing. Default to the
+    // cast media so position evidence is attributable; tests override it to
+    // simulate a takeover or an opaque/empty TrackURI.
+    trackUri: options.trackUri,
+    // A real renderer advances its position while playing. Successful resume
+    // samples opt in so a stationary RelTime keeps its own meaning; a slow
+    // start can hold the position for the first few reads after the resume.
+    advance: options.advance ?? 0,
+    advanceAfter: options.advanceAfter ?? 0,
+    // A guarded recovery cast is the first Play of its own session, not a
+    // second Play on an existing one.
+    advanceFirstPlay: options.advanceFirstPlay ?? false,
+    resumeReads: 0,
     finish() { device.transport = 'STOPPED'; },
     pause(state = 'PAUSED_PLAYBACK') { device.transport = state; device.pausedPolls = 0; device.stoppedPolls = 0; },
     resume() { device.transport = 'PLAYING'; device.polls = 0; device.pausedPolls = 0; device.stoppedPolls = 0; },
@@ -202,13 +228,34 @@ async function fakeDevice(t, options = {}) {
         device.verifyArmed = '';
       }
       if (device.positionInfoUnsupported) return respond(500, fault);
+      const resumed = device.transport === 'PLAYING' &&
+        device.commands.filter(name => name === 'Play').length > 1;
+      if (resumed) device.resumePositionReads++;
+      if (device.positionLossAfter && resumed &&
+          device.resumePositionReads > device.positionLossAfter) return respond(500, fault);
+      // Simulated progress starts with the NAS resume, not the initial cast,
+      // so the frozen pause position stays exact for the assertions below.
+      const resumedPlay = device.advance && device.transport === 'PLAYING' &&
+        (device.advanceFirstPlay ||
+          device.commands.filter(name => name === 'Play').length > 1);
+      if (resumedPlay) device.resumeReads++;
+      if (resumedPlay && device.resumeReads > device.advanceAfter) {
+        device.relTime = _internals.formatTime(secondsOf(device.relTime) + device.advance);
+      }
       respond(200, envelope('<u:GetPositionInfoResponse>' +
         '<TrackDuration>' + device.trackDuration + '</TrackDuration>' +
         '<RelTime>' + device.relTime + '</RelTime>' +
-        '<TrackURI>' + _internals.escapeXml(device.trackUri) + '</TrackURI>' +
+        '<TrackURI>' + _internals.escapeXml(device.trackUri ?? device.uri) + '</TrackURI>' +
         '</u:GetPositionInfoResponse>'));
     } else if (action === 'GetTransportInfo') {
       if (device.offlinePolls) return respond(500, fault);
+      // Reaching the end shows up as STOPPED on the transport poll, with the
+      // final position read separately landing on the duration.
+      if (device.finishAfterResumeReads && device.transport === 'PLAYING' &&
+          device.resumePositionReads >= device.finishAfterResumeReads) {
+        device.relTime = device.trackDuration;
+        device.transport = 'STOPPED';
+      }
       if (device.verifyReady) {
         const mode = device.verifyReady;
         device.verifyReady = '';
@@ -221,7 +268,11 @@ async function fakeDevice(t, options = {}) {
           '</u:GetTransportInfoResponse>'));
       }
       device.polls++;
-      if (device.pauseFirstPoll && !device.firstPollDone) {
+      if (device.stopFirstPoll && !device.firstPollDone) {
+        device.firstPollDone = true;
+        device.transport = 'STOPPED';
+        device.stoppedPolls = 0;
+      } else if (device.pauseFirstPoll && !device.firstPollDone) {
         device.firstPollDone = true;
         device.transport = 'PAUSED_PLAYBACK';
         device.pausedPolls = 0;
@@ -790,7 +841,8 @@ test('外部停止后 NAS 恢复时，设备从头再播会补一次 Seek 回到
   const item = track(t);
   let clock = 0;
   const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:02:23',
-    trackDuration: '00:20:55', playResetsPosition: true, seekUpdatesPosition: true });
+    trackDuration: '00:20:55', playResetsPosition: true, seekUpdatesPosition: true,
+    advance: 1 });
   use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
   const states = [];
   const controls = {};
@@ -805,7 +857,10 @@ test('外部停止后 NAS 恢复时，设备从头再播会补一次 Seek 回到
   await waitFor(() => states.filter(state => state === 'playing').length === 2);
   await waitFor(() => fake.device.seekCount === 1);
   assert.equal(fake.device.seek, '00:02:23');
-  assert.equal(fake.device.relTime, '00:02:23');
+  // The simulated renderer now advances while playing, so the position must
+  // stay at or beyond the restored pause point instead of resetting to 0:00.
+  assert.ok(secondsOf(fake.device.relTime) >= secondsOf(fake.device.seek),
+    '恢复后应从暂停位置继续前进');
   controller.abort();
   await session;
 });
@@ -814,7 +869,7 @@ test('设备自己恢复或已回到原位置时不补 Seek，也不重复 Play'
   const item = track(t);
   let clock = 0;
   const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:02:23',
-    trackDuration: '00:20:55' });
+    trackDuration: '00:20:55', advance: 1 });
   use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
   const states = [];
   const controls = {};
@@ -889,7 +944,7 @@ test('恢复确认的最后查询为 TRANSITIONING 或网络错误时不重投�
     const item = track(t);
     let clock = 0;
     const fake = await fakeDevice(t, { stopAfterPolls: 1e9, ignoreResume: 'same-uri',
-      verifyReply, relTime: '00:00:13', trackDuration: '00:30:36' });
+      verifyReply, relTime: '00:00:13', trackDuration: '00:30:36', advance: 1 });
     use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
     const states = [];
     const controls = {};
@@ -976,7 +1031,7 @@ test('显式恢复被设备确认后不重投，随后设备再次暂停也不�
   const item = track(t);
   let clock = 0;
   const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:00:13',
-    trackDuration: '00:30:36' });
+    trackDuration: '00:30:36', advance: 1 });
   use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
   const states = [];
   const controls = {};
@@ -1002,6 +1057,278 @@ test('显式恢复被设备确认后不重投，随后设备再次暂停也不�
   assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
   controller.abort();
   await session;
+});
+
+test('显式恢复时设备慢启动，进度稍后前进也确认播放且不重投', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:00:13',
+    trackDuration: '00:30:36', advance: 1, advanceAfter: 3 });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    state => states.push(state), controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => states.includes('paused'));
+
+  const started = clock;
+  assert.equal(await controls.resume(), true);
+  // The device reported PLAYING but held the same position for a few samples.
+  // The grace covers that slow start without a re-cast or a second Play.
+  assert.ok(clock - started >= 2500, '慢启动应经过多个有效样本再确认');
+  assert.ok(clock - started <= 6000, '慢启动应在宽限内确认');
+  await waitFor(() => states.filter(state => state === 'playing').length === 2);
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.commands.includes('Stop'), false);
+  assert.equal(fake.device.commands.includes('Seek'), false);
+  controller.abort();
+  await session;
+});
+
+test('显式恢复时设备只报 PLAYING 但同曲进度不动，宽限后只报告忽略，不重投也不跳歌', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:02:19',
+    trackDuration: '00:20:55' });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const pausedAt = [];
+  const transitions = () => states.filter((state, i) => state !== states[i - 1]);
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    (state, seconds) => {
+      states.push(state);
+      if (state === 'paused' && Number.isFinite(seconds)) pausedAt.push(seconds);
+    }, controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => states.includes('paused'));
+  await waitFor(() => pausedAt.includes(139));
+
+  const started = clock;
+  await assert.rejects(controls.resume(), error => {
+    assert.equal(error.resumeIgnored, true);
+    assert.ok(error.position >= 139, '忽略继续时带上冻结进度');
+    return true;
+  });
+  // PLAYING alone is not proof: the same position never moved, so the resume
+  // is reported as ignored after a grace with several valid samples.
+  assert.ok(clock - started >= 4000, '假 PLAYING 应经过宽限与多个有效样本');
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.commands.includes('Stop'), false);
+  assert.equal(fake.device.commands.includes('Seek'), false);
+  assert.deepEqual(transitions(), ['playing', 'paused']);
+  assert.equal(states.filter(state => state === 'playing').length, 1);
+  controller.abort();
+  await session;
+});
+
+test('恢复确认以第一份新读数为基线，冻结在暂停点时不把自身位置当作前进', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:00:16',
+    trackDuration: '00:30:36' });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const pausedAt = [];
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    (state, seconds) => {
+      states.push(state);
+      if (state === 'paused' && Number.isFinite(seconds)) pausedAt.push(seconds);
+    }, controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => pausedAt.includes(16));
+  // The renderer actually sits at 0:18, while the local sample still says
+  // 0:16. That stale estimate must not make the first read look like motion.
+  fake.device.relTime = '00:00:18';
+
+  const started = clock;
+  await assert.rejects(controls.resume(), error => {
+    assert.equal(error.resumeIgnored, true);
+    assert.ok(error.position >= 18, '重投应使用校准后的 18 秒，而不是旧估计');
+    return true;
+  });
+  assert.ok(clock - started >= 4000, '需要后续读数确认没有真正前进');
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.seekCount, 0);
+  assert.equal(fake.device.commands.includes('Stop'), false);
+  controller.abort();
+  await session;
+});
+
+test('恢复确认期间设备丢失进度查询时，有限缺失后按不可验证继续而不盲目重投', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:00:13',
+    trackDuration: '00:30:36', positionLossAfter: 2 });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    state => states.push(state), controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => states.includes('paused'));
+
+  const started = clock;
+  assert.equal(await controls.resume(), true, '设备不再提供位置时按不可验证继续');
+  assert.ok(clock - started >= 3000, '先要有有效读数再判断缺失');
+  assert.ok(clock - started <= 9000, '缺失确认必须有上限');
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.seekCount, 0);
+  assert.equal(fake.device.commands.includes('Stop'), false);
+  controller.abort();
+  await session;
+});
+
+test('续播时同曲真的抵达末尾而 STOPPED，按自然播完处理而不是重投或保持暂停', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:30:34',
+    trackDuration: '00:30:36', finishAfterResumeReads: 2 });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    state => states.push(state), controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => states.includes('paused'));
+  const waiting = controls.resume();
+  // The resume reached PLAYING, then the same track finished on its own and
+  // the final read landed on the duration.
+  await Promise.race([session, new Promise((_, fail) =>
+    setTimeout(() => fail(new Error('未按自然播完结束')), 3000))]);
+  assert.equal(await waiting, false, '自然播完会结束旧的恢复等待');
+  assert.equal(secondsOf(fake.device.relTime), secondsOf(fake.device.trackDuration));
+  assert.deepEqual(states.filter((state, i) => state !== states[i - 1]), ['playing', 'paused']);
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.seekCount, 0);
+  assert.equal(fake.device.commands.includes('Stop'), false);
+});
+
+test('空 TrackURI 不当作卡死证据：恢复在有限宽限后按不可验证继续', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:00:13',
+    trackDuration: '00:30:36', trackUri: '' });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    state => states.push(state), controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => states.includes('paused'));
+
+  const started = clock;
+  assert.equal(await controls.resume(), true);
+  assert.ok(clock - started >= 4000, '不可验证也要经过有界宽限');
+  assert.ok(clock - started <= 12000, '不可验证的宽限必须有上限');
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.seekCount, 0);
+  controller.abort();
+  await session;
+});
+
+test('全程恒零的进度不当作卡死证据，有限宽限后按不可验证继续', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:00:00',
+    trackDuration: '00:30:36' });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controls = {};
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 0, 1,
+    state => states.push(state), controls);
+  await waitFor(() => states.includes('playing'));
+  assert.equal(await controls.pause(), true);
+  fake.device.pause();
+  await waitFor(() => states.includes('paused'));
+
+  const started = clock;
+  assert.equal(await controls.resume(), true);
+  assert.ok(clock - started >= 4000);
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 2);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  controller.abort();
+  await session;
+});
+
+test('重投后只报 PLAYING 但进度不动时不提前报告播放，最终以可见错误结束', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:01:23',
+    trackDuration: '00:20:55' });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 83, 1,
+    state => states.push(state), { recover: true });
+  await assert.rejects(session, /未继续播放/);
+  assert.equal(states.includes('playing'), false, '确认进度前不能虚报播放');
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 1);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.commands.includes('Stop'), false);
+});
+
+test('重投后同曲实际前进才报告播放，且不重复重投', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:01:23',
+    trackDuration: '00:20:55', advance: 1, advanceFirstPlay: true });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 83, 1,
+    state => states.push(state), { recover: true });
+  await waitFor(() => states.includes('playing'));
+  assert.ok(fake.device.resumeReads >= 2, '先有基线读数，再由后续前进确认');
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 1);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.seekCount, 1);
+  controller.abort();
+  await session;
+});
+
+test('重投开始时的短暂 STOPPED 不会关闭进度验证', async t => {
+  const item = track(t);
+  let clock = 0;
+  const fake = await fakeDevice(t, { stopAfterPolls: 1e9, relTime: '00:01:23',
+    trackDuration: '00:20:55', stopFirstPoll: true, stoppedResumeAfterPolls: 2 });
+  use(t, { localAddress: () => '127.0.0.1', now: () => clock, pause: async ms => { clock += ms; } });
+  const states = [];
+  const controller = new AbortController();
+  const session = play(item, rendererFor(fake), 40, controller.signal, null, 83, 1,
+    state => states.push(state), { recover: true });
+  await assert.rejects(session, /未继续播放/);
+  assert.equal(states.includes('playing'), false);
+  assert.equal(fake.device.commands.filter(name => name === 'Play').length, 1);
+  assert.equal(fake.device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
+  assert.equal(fake.device.commands.includes('Stop'), false);
 });
 
 test('DLNA 拒绝试听、倍速、无效设备与不可读曲目', async t => {

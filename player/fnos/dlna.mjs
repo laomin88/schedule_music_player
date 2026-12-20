@@ -45,6 +45,16 @@ const PAUSE_HOLD_MS = 15000;
 // engine takes its single guarded re-cast.
 const RESUME_CONFIRM_SAMPLES = 2;
 const RESUME_CONFIRM_MS = 3500;
+// Some renderers report PLAYING immediately but keep the same position for a
+// while (slow start) or never move at all. Trust a usable, same-track position
+// only after it actually advances; allow a short grace with several valid
+// samples before treating a frozen PLAYING as an ignored resume.
+const RESUME_PROGRESS_SAMPLES = 3;
+const RESUME_PROGRESS_MS = 4000;
+// A device that loses GetPositionInfo after giving valid readings cannot be
+// proven stuck. Fall back to the plain PLAYING confirmation after this many
+// consecutive missing reads, never by re-casting blindly.
+const RESUME_MISSING_SAMPLES = 3;
 const RESUME_IDLE_STATES = new Set(['PAUSED_PLAYBACK', 'PAUSED', 'STOPPED', 'NO_MEDIA_PRESENT']);
 const STOP_TIMEOUT = 2000;
 const START_TIMEOUT = 15000;
@@ -604,6 +614,17 @@ function sameTrackUrl(remote, local) {
   try { return new URL(local).pathname === url.pathname; } catch { return false; }
 }
 
+// Only a parseable URL can prove that a reported position belongs to our cast.
+// An empty or opaque TrackURI must never be used as evidence that playback is
+// stuck, or the NAS would re-cast over a renderer that simply hides the field.
+function trustedTrackUrl(remote) {
+  if (typeof remote !== 'string' || !remote) return false;
+  try {
+    const url = new URL(remote);
+    return url.protocol === 'http:' || url.protocol === 'https:';
+  } catch { return false; }
+}
+
 // UPnP times are HH:MM:SS; devices may zero or omit them once stopped.
 function parseTime(value) {
   if (typeof value !== 'string') return NaN;
@@ -805,6 +826,13 @@ export async function play(track, renderer, volume, signal, seconds, position = 
 
     let playing = false;
     let paused = false;
+    // A guarded recovery re-cast must also prove the renderer really advances.
+    // A device that answers with PLAYING forever but never moves would
+    // otherwise look like a successful recovery until the user notices.
+    const verify = controls?.recover === true
+      ? { startedAt: 0, valid: 0, missing: 0, stalled: 0, done: false,
+        baseRel: NaN, sawPositive: false, trusted: false }
+      : null;
     // An accepted NAS Pause may make the renderer report STOPPED before the
     // next transport poll. Remember the intent so that STOPPED is held as a
     // pause instead of being mistaken for the end of the track.
@@ -822,6 +850,9 @@ export async function play(track, renderer, volume, signal, seconds, position = 
     // pending target lets the first PLAYING confirmation restore the position.
     let resumePending = false;
     let resumeTarget = NaN;
+    // A resume Play was issued since the last pause. A later STOPPED that
+    // matches the end of this same track is a natural finish, not a pause.
+    let resumeTried = false;
     let playingSince = 0;
     let endured = false;
     let misses = 0;
@@ -906,12 +937,229 @@ export async function play(track, renderer, volume, signal, seconds, position = 
       const position = read && usable(read.rel) && (read.rel > 0 || !usable(estimate))
         ? read.rel : estimate;
       if (usable(duration) && duration > 0 && usable(position)) {
-        if (position >= duration - END_MARGIN) return { verdict: 'end' };
+        // Another source's track can also be near its end; check it first so
+        // its finish is never mistaken for ours and used to advance the queue.
         if (read?.uri && !sameTrackUrl(read.uri, media.url)) return { verdict: 'foreign', position };
+        if (position >= duration - END_MARGIN) return { verdict: 'end' };
         return { verdict: 'early', position };
       }
       // No usable progress at all: keep the usual natural-end behavior.
       return { verdict: 'unknown' };
+    }
+    // A device reading may reveal a position further than the local estimate.
+    // Merge it upward so a re-cast resumes from what the renderer really
+    // reported, never from an older sample or the front end's estimate.
+    const calibrate = rel => {
+      if (!usable(rel) || !(rel > 0)) return;
+      if (!usable(sample.position) || rel > sample.position) {
+        sample.position = rel;
+        sample.at = adapters.now();
+      }
+    };
+    // One shared rule for proof of playback: PLAYING alone is not proof because
+    // some renderers keep the frozen position after acknowledging Play. The
+    // first fresh reading is only a baseline; a later forward move confirms.
+    // A stall can only be proven with a parseable same-track URI plus a real
+    // positive position. Missing, empty or constant-zero positions are limited
+    // to a bounded fallback instead of a blind re-cast.
+    const moved = (rel, baseline) => usable(rel) && Number.isFinite(baseline) &&
+      rel > baseline + 0.25;
+    const trusted = read => Boolean(read && trustedTrackUrl(read.uri) &&
+      sameTrackUrl(read.uri, media.url));
+    // An explicit NAS resume is confirmed only when the same track's position
+    // actually moves forward. Returns 'playing' once confirmed, 'abort' when
+    // the session ended, and 'waiting'/'ignored' otherwise. 'ignored' leaves
+    // the single guarded re-cast to the engine.
+    async function confirmResumeProgress(wait) {
+      const elapsed = adapters.now() - wait.startedAt;
+      const read = await readPosition();
+      if (signal?.aborted) return 'abort';
+      // A pause, abort or newer resume settled this wait; never act for it.
+      if (resumeWait !== wait || wait.done) return 'cancelled';
+      if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
+        settleResumeWait('cancelled');
+        throw takeover(currentPosition(adapters.now()));
+      }
+      const rel = read && usable(read.rel) ? read.rel : NaN;
+      if (trusted(read)) wait.trusted = true;
+      // A renderer that restarted the same URI at 0:00 needs the frozen
+      // position restored once. That Seek is not evidence of playback.
+      if (resumePending && Number.isFinite(resumeTarget) && usable(rel)) {
+        if (rel <= RESUME_RESET_SECONDS) {
+          try {
+            await command(endpoint, 'Seek',
+              { InstanceID: 0, Unit: 'REL_TIME', Target: formatTime(resumeTarget) }, signal);
+            if (signal?.aborted) return 'abort';
+            if (resumeWait !== wait || wait.done) return 'cancelled';
+            calibrate(resumeTarget);
+            wait.baseRel = resumeTarget;
+            wait.maxRel = Math.max(wait.maxRel, resumeTarget);
+            wait.valid = Math.max(wait.valid, 1);
+          } catch (error) {
+            if (signal?.aborted) return 'abort';
+            if (resumeWait !== wait || wait.done) return 'cancelled';
+          }
+          resumePending = false;
+          resumeTarget = NaN;
+          return 'waiting';
+        }
+        // The renderer continued from a real position on its own.
+        resumePending = false;
+        resumeTarget = NaN;
+      }
+      if (!usable(rel)) {
+        wait.missing++;
+        // An empty or unsupported position reply cannot prove the renderer is
+        // stuck. Degrade to the plain PLAYING confirmation after a bounded
+        // wait instead of re-casting a device that hides its progress.
+        if (wait.valid === 0 && elapsed >= RESUME_CONFIRM_MS) {
+          settleResumeWait('playing');
+          return 'playing';
+        }
+        if (wait.valid > 0 && wait.missing >= RESUME_MISSING_SAMPLES &&
+            elapsed >= RESUME_PROGRESS_MS) {
+          settleResumeWait('playing');
+          return 'playing';
+        }
+        return 'waiting';
+      }
+      wait.missing = 0;
+      if (rel > 0) wait.sawPositive = true;
+      if (!Number.isFinite(wait.baseRel)) {
+        // The first fresh reading is the baseline. The local estimate may lag
+        // the real pause point, so it must never make a stale reading look
+        // like progress; use it only to calibrate the re-cast target.
+        wait.baseRel = rel;
+        wait.maxRel = rel;
+        wait.valid = 1;
+        calibrate(rel);
+        return 'waiting';
+      }
+      if (rel < wait.baseRel - 1) {
+        // The renderer jumped backwards (not to 0:00, already handled above).
+        // Rebase instead of treating the restart as progress or as a stall.
+        wait.baseRel = rel;
+        wait.stalled = 0;
+        return 'waiting';
+      }
+      wait.valid++;
+      wait.maxRel = Math.max(wait.maxRel, rel);
+      if (moved(rel, wait.baseRel)) {
+        calibrate(rel);
+        settleResumeWait('playing');
+        return 'playing';
+      }
+      wait.stalled++;
+      if (wait.valid >= RESUME_PROGRESS_SAMPLES && wait.stalled >= 2 &&
+          elapsed >= RESUME_PROGRESS_MS) {
+        // Re-check the latest state before concluding the renderer is stuck.
+        // A pause or stop that arrived during the reads wins, and an unclear
+        // answer starts another window instead of risking a wrong re-cast.
+        let verdict = '';
+        try {
+          const xml = await command(endpoint, 'GetTransportInfo', { InstanceID: 0 }, signal);
+          verdict = String(xmlValue(xml, 'CurrentTransportState') ?? '').toUpperCase();
+        } catch (error) {
+          if (signal?.aborted) return 'abort';
+        }
+        if (signal?.aborted) return 'abort';
+        if (resumeWait !== wait || wait.done) return 'cancelled';
+        if (RESUME_IDLE_STATES.has(verdict)) {
+          // The listener paused or stopped again; keep the frozen position.
+          resumePending = false;
+          resumeTarget = NaN;
+          settleResumeWait('cancelled');
+          return 'cancelled';
+        }
+        if (verdict !== 'PLAYING') {
+          wait.samples = 0;
+          wait.startedAt = adapters.now();
+          return 'waiting';
+        }
+        if (!wait.trusted || !wait.sawPositive) {
+          // The renderer gives no reliable same-track position, so a stall
+          // cannot be proven. Keep the bounded compatibility: report playing
+          // after the grace rather than re-casting blindly.
+          if (elapsed < RESUME_PROGRESS_MS + RESUME_CONFIRM_MS) return 'waiting';
+          settleResumeWait('playing');
+          return 'playing';
+        }
+        const error = new Error('设备未继续播放，正在按暂停位置重新投放。');
+        error.resumeIgnored = true;
+        const position = Math.max(usable(sample.position) ? sample.position : 0, wait.maxRel);
+        if (position > 0) error.position = position;
+        settleResumeWait('ignored', error);
+        return 'ignored';
+      }
+      return 'waiting';
+    }
+    // A guarded recovery re-cast must prove real progress too, so a renderer
+    // that keeps reporting PLAYING without moving ends in a visible error
+    // instead of a silent, motionless "playing" session. Returns true once the
+    // cast may be reported as playing (proven progress, or a bounded fallback
+    // for a device that exposes no usable position).
+    async function verifyRecoveryPlaying() {
+      if (!verify || verify.done) return true;
+      if (!verify.startedAt) verify.startedAt = adapters.now();
+      const elapsed = adapters.now() - verify.startedAt;
+      const read = await readPosition();
+      if (signal?.aborted) return false;
+      if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
+        throw takeover(currentPosition(adapters.now()));
+      }
+      if (trusted(read)) verify.trusted = true;
+      const rel = read && usable(read.rel) ? read.rel : NaN;
+      if (!usable(rel)) {
+        verify.missing++;
+        // A device that exposes no usable position cannot be checked. Stop
+        // verifying after a bounded wait rather than failing a cast that may
+        // be audible or re-casting it in a loop.
+        if ((verify.valid === 0 && elapsed >= RESUME_CONFIRM_MS) ||
+            (verify.valid > 0 && verify.missing >= RESUME_MISSING_SAMPLES &&
+              elapsed >= RESUME_PROGRESS_MS) ||
+            elapsed >= RESUME_PROGRESS_MS + RESUME_CONFIRM_MS) {
+          verify.done = true;
+          return true;
+        }
+        return false;
+      }
+      verify.missing = 0;
+      if (rel > 0) verify.sawPositive = true;
+      if (!Number.isFinite(verify.baseRel)) {
+        // The first reading after the re-cast is the baseline; the position
+        // handed to Seek is not proof that the renderer actually advanced.
+        verify.baseRel = rel;
+        verify.valid = 1;
+        calibrate(rel);
+        return false;
+      }
+      if (rel < verify.baseRel - 1) {
+        verify.baseRel = rel;
+        verify.stalled = 0;
+        verify.valid = 1;
+        calibrate(rel);
+        return false;
+      }
+      verify.valid++;
+      if (moved(rel, verify.baseRel)) {
+        verify.done = true;
+        calibrate(rel);
+        return true;
+      }
+      verify.stalled++;
+      if (verify.valid >= RESUME_PROGRESS_SAMPLES && verify.stalled >= 2 &&
+          elapsed >= RESUME_PROGRESS_MS) {
+        if (!verify.trusted || !verify.sawPositive) {
+          // Without a trustworthy same-track URI and a real position the stall
+          // cannot be proven; fall back to a bounded PLAYING confirmation.
+          if (elapsed < RESUME_PROGRESS_MS + RESUME_CONFIRM_MS) return false;
+          verify.done = true;
+          return true;
+        }
+        verify.done = true;
+        throw userError('设备未继续播放，请检查音箱或电视。');
+      }
+      return false;
     }
     // A NAS resume from a renderer-side pause reuses this session: no new URI,
     // no seek and no re-cast, so the device continues from its frozen position.
@@ -921,10 +1169,15 @@ export async function play(track, renderer, volume, signal, seconds, position = 
       controls.pause = async () => {
         if (signal?.aborted) return false;
         // A new pause supersedes any resume still waiting for confirmation.
+        // Its Play, reads and promises belong to the old intent: settle them
+        // now and drop the shared task so a later resume issues a new Play
+        // instead of being deduplicated onto the cancelled attempt.
         resumeIntent++;
         resumePending = false;
         resumeTarget = NaN;
+        resumeTried = false;
         settleResumeWait('cancelled');
+        resumeTask = null;
         // Mark first: the Pause command and the next transport poll race, and a
         // renderer may answer STOPPED before enqueue() resolves.
         pauseRequested = true;
@@ -953,8 +1206,12 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         const fromPause = paused || pauseRequested;
         if (fromPause) {
           resumePending = true;
-          resumeTarget = usable(sample.position) && sample.position > RESUME_TARGET_MIN
-            ? sample.position : NaN;
+          resumeTried = true;
+          // A pause not yet confirmed by a poll leaves the local sample behind
+          // the real point; estimate forward while the renderer may still be
+          // playing. A confirmed pause keeps its frozen, device-reported value.
+          const base = paused ? sample.position : estimatedPosition(adapters.now());
+          resumeTarget = usable(base) && base > RESUME_TARGET_MIN ? base : NaN;
         }
         // If the renderer never confirmed a pause it may still be playing; a
         // Play is harmless and lets the next poll report the real state.
@@ -973,8 +1230,14 @@ export async function play(track, renderer, volume, signal, seconds, position = 
           // transport poll to confirm PLAYING before claiming a resume.
           resumeEpoch++;
           return new Promise((resolve, reject) => {
+            // No local estimate is trusted as the baseline: the first fresh
+            // device reading is. That reading may be ahead of the frozen
+            // estimate, and treating it as forward motion would falsely
+            // confirm a renderer that never moved.
             resumeWait = { epoch: resumeEpoch, startedAt: adapters.now(), samples: 0,
-              done: false, resolve, reject };
+              done: false, resolve, reject, sawPlaying: false, valid: 0, stalled: 0,
+              missing: 0, baseRel: NaN, maxRel: -Infinity, sawPositive: false,
+              trusted: false };
           });
         })();
         resumeTask = task;
@@ -1021,58 +1284,102 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         misses = 0;
       }
       if (state === 'PLAYING') {
-        // A poll started after the accepted Play proves the renderer really
-        // continues; an in-flight poll from before cannot answer for it.
-        if (resumeWait && resumeWait.epoch === resumePollEpoch) settleResumeWait('playing');
-        // Only a poll started after the device accepted the Pause proves it
-        // ignored the request; an earlier in-flight PLAYING must not clear it.
-        if (pauseRequested && pollEpoch === pauseEpoch) pauseRequested = false;
-        // A pause ended. Confirm it is still our media before claiming a resume;
-        // a foreign URL means the renderer was taken over by another source.
-        if (paused) {
-          const read = await readPosition();
-          if (signal?.aborted) return;
-          if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
-            // Paused time is not playback: report the frozen position.
-            throw takeover(currentPosition(adapters.now()));
-          }
-          if (resumePending) {
-            resumePending = false;
-            const target = resumeTarget;
-            resumeTarget = NaN;
-            // A renderer that dropped the URI and restarted from 0:00 needs one
-            // Seek back to where the NAS paused. A device that resumed at the
-            // same position itself is left alone.
-            if (Number.isFinite(target) && usable(read?.rel) &&
-                read.rel <= RESUME_RESET_SECONDS) {
-              try {
-                await command(endpoint, 'Seek',
-                  { InstanceID: 0, Unit: 'REL_TIME', Target: formatTime(target) }, signal);
-                sample.position = target;
-                sample.at = adapters.now();
-              } catch (error) {
-                if (signal?.aborted) return;
+        // Only a poll started after the accepted Play can answer for it. An
+        // in-flight poll from before must neither confirm a resume nor make
+        // the frozen UI look like playback. A pause followed by a quick resume
+        // may not have reached the paused branch yet, so gate on the wait
+        // itself instead of the local paused flag.
+        const resume = resumeWait && !resumeWait.done ? resumeWait : null;
+        const intentAtPoll = resumeIntent;
+        if (resume && resume.epoch !== resumePollEpoch) {
+          await adapters.pause(POLL_MS, signal);
+          continue;
+        }
+        // A renderer may acknowledge Play and report PLAYING while still
+        // frozen at the pause position. Keep the UI paused until the same
+        // track's position actually moves (or the device offers no progress,
+        // which falls back to the plain PLAYING confirmation).
+        let resumed = true;
+        if (resume) {
+          resume.sawPlaying = true;
+          const outcome = await confirmResumeProgress(resume);
+          if (outcome === 'abort') return;
+          resumed = outcome === 'playing';
+        }
+        if (resumed) {
+          // Only a poll started after the device accepted the Pause proves it
+          // ignored the request; an earlier in-flight PLAYING must not clear it.
+          if (pauseRequested && pollEpoch === pauseEpoch) pauseRequested = false;
+          // A pause ended. Confirm it is still our media before claiming a resume;
+          // a foreign URL means the renderer was taken over by another source.
+          if (paused) {
+            const read = await readPosition();
+            if (signal?.aborted) return;
+            // A pause or newer resume that arrived during the read owns the
+            // session now; this old confirmation must not calibrate or seek.
+            if (intentAtPoll !== resumeIntent) {
+              await adapters.pause(POLL_MS, signal);
+              continue;
+            }
+            if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
+              // Paused time is not playback: report the frozen position.
+              throw takeover(currentPosition(adapters.now()));
+            }
+            if (resumePending) {
+              resumePending = false;
+              const target = resumeTarget;
+              resumeTarget = NaN;
+              // A renderer that dropped the URI and restarted from 0:00 needs one
+              // Seek back to where the NAS paused. A device that resumed at the
+              // same position itself is left alone.
+              if (Number.isFinite(target) && usable(read?.rel) &&
+                  read.rel <= RESUME_RESET_SECONDS) {
+                try {
+                  await command(endpoint, 'Seek',
+                    { InstanceID: 0, Unit: 'REL_TIME', Target: formatTime(target) }, signal);
+                  sample.position = target;
+                  sample.at = adapters.now();
+                } catch (error) {
+                  if (signal?.aborted) return;
+                }
               }
             }
           }
-        }
-        if (!playing || paused) {
-          playingSince = adapters.now();
-          // Paused time is not play time: continue estimating from here.
-          sample.at = adapters.now();
-        }
-        if (sample.at === null) sample.at = adapters.now();
-        playing = true;
-        paused = false;
-        // Only transitions are reported; repeated PLAYING polls must not reset
-        // the position estimate or log another start.
-        report('playing');
-        if (sampleFailures < 2 && samplePolls++ % POSITION_SAMPLE_POLLS === 0) {
-          await sampleProgress();
-          if (signal?.aborted) return;
+          if (!playing || paused) {
+            playingSince = adapters.now();
+            // Paused time is not play time: continue estimating from here.
+            sample.at = adapters.now();
+          }
+          if (sample.at === null) sample.at = adapters.now();
+          playing = true;
+          paused = false;
+          // A guarded recovery cast stays "connecting" until the same track's
+          // progress really moves (or the device exposes no usable position).
+          // Reporting PLAYING first would claim sound that never comes and only
+          // fail several seconds later.
+          if (verify && !verify.done) {
+            const confirmed = await verifyRecoveryPlaying();
+            if (signal?.aborted) return;
+            if (!confirmed) {
+              await adapters.pause(POLL_MS, signal);
+              continue;
+            }
+            // The verified cast starts playing now; frozen time is not counted.
+            playingSince = adapters.now();
+            sample.at = adapters.now();
+          }
+          // Only transitions are reported; repeated PLAYING polls must not reset
+          // the position estimate or log another start.
+          report('playing');
+          if (sampleFailures < 2 && samplePolls++ % POSITION_SAMPLE_POLLS === 0) {
+            await sampleProgress();
+            if (signal?.aborted) return;
+          }
         }
       } else if (state === 'PAUSED_PLAYBACK' || state === 'PAUSED') {
         pauseRequested = false;
+        // A pause observed by the user wins over a recovery health check.
+        if (verify) verify.done = true;
         if (!paused) {
           const now = adapters.now();
           freezeSample(now);
@@ -1098,7 +1405,8 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         // of later being taken for a finished track and advancing the queue.
         if (playing && !paused) {
           if (!endured && adapters.now() - playingSince < 800) {
-            // A just-started renderer can briefly report STOPPED while it switches input.
+            // A just-started renderer can briefly report STOPPED while it
+            // switches input. This must not end a recovery health check.
             endured = true;
           } else if (pauseRequested && adapters.now() - pauseRequestedAt <= PAUSE_HOLD_MS) {
             // The NAS asked for Pause and the renderer answers with STOPPED.
@@ -1106,6 +1414,7 @@ export async function play(track, renderer, volume, signal, seconds, position = 
             // STOPPED); a device without GetPositionInfo keeps the estimate.
             // Either way, hold this track and let a later NAS resume continue
             // it instead of advancing the queue.
+            if (verify) verify.done = true;
             const read = await readPosition();
             if (signal?.aborted) return;
             const now = adapters.now();
@@ -1123,6 +1432,9 @@ export async function play(track, renderer, volume, signal, seconds, position = 
             const verdict = await classifyStopped();
             if (verdict.verdict === 'abort') return;
             if (verdict.verdict === 'foreign') throw takeover(verdict.position);
+            // A real stop or early pause ends the recovery health check; a
+            // natural end closes the session below.
+            if (verify) verify.done = true;
             if (verdict.verdict === 'early') {
               const now = adapters.now();
               freezeSample(now);
@@ -1136,45 +1448,92 @@ export async function play(track, renderer, volume, signal, seconds, position = 
               return;
             }
           }
+        } else if (paused && resumeTried && resumeWait?.sawPlaying) {
+          // The renderer reported PLAYING for our resume and is now STOPPED,
+          // which may be the track reaching its end. Only a trusted same-track
+          // reading at the end proves a natural finish; an early stop, an
+          // unreadable position or a taken over renderer stays paused and is
+          // never re-cast over the user's pause. A STOPPED that still predates
+          // the resume Play is left to the resume confirmation below.
+          resumeTried = false;
+          const verdict = await classifyStopped();
+          if (verdict.verdict === 'abort') return;
+          if (verdict.verdict === 'foreign') throw takeover(verdict.position);
+          if (verdict.verdict === 'end') {
+            natural = true;
+            return;
+          }
+          resumePending = false;
+          resumeTarget = NaN;
         }
       }
       // An accepted NAS Play that the renderer never follows with PLAYING is
       // not a resume. After a few confirming polls (with a time cap), verify
       // once more and leave the single guarded re-cast to the engine.
-      if (resumeWait && resumeWait.epoch === resumePollEpoch && RESUME_IDLE_STATES.has(state)) {
-        resumeWait.samples++;
-        if (resumeWait.samples >= RESUME_CONFIRM_SAMPLES &&
-            adapters.now() - resumeWait.startedAt >= RESUME_CONFIRM_MS) {
-          const read = await readPosition();
-          if (signal?.aborted) return;
-          // Never re-cast over another source's content.
-          if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
-            settleResumeWait('cancelled');
-            throw takeover(currentPosition(adapters.now()));
-          }
-          // The renderer may have started while the position was being read.
-          // Only a definitive PLAYING or paused/stopped answer decides; a
-          // transition or a failed read proves nothing and must not preempt a
-          // renderer that is still starting.
-          let verdict = '';
-          try {
-            const xml = await command(endpoint, 'GetTransportInfo', { InstanceID: 0 }, signal);
-            verdict = String(xmlValue(xml, 'CurrentTransportState') ?? '').toUpperCase();
-          } catch (error) {
+      // An accepted NAS Play that the renderer never follows with PLAYING is
+      // not a resume. After a few confirming polls (with a time cap), verify
+      // once more and leave the single guarded re-cast to the engine.
+      const idleWait = resumeWait && resumeWait.epoch === resumePollEpoch &&
+        RESUME_IDLE_STATES.has(state) ? resumeWait : null;
+      if (idleWait) {
+        if (idleWait.sawPlaying) {
+          // The renderer did reach PLAYING and has now paused or stopped again.
+          // Treat that like a user pause: keep the frozen position and never
+          // re-cast over a deliberate stop.
+          resumePending = false;
+          resumeTarget = NaN;
+          settleResumeWait('cancelled');
+        } else {
+          idleWait.samples++;
+          if (idleWait.samples >= RESUME_CONFIRM_SAMPLES &&
+              adapters.now() - idleWait.startedAt >= RESUME_CONFIRM_MS) {
+            const read = await readPosition();
             if (signal?.aborted) return;
-          }
-          if (verdict === 'PLAYING') {
-            settleResumeWait('playing');
-          } else if (RESUME_IDLE_STATES.has(verdict)) {
-            const error = new Error('设备未继续播放，正在按暂停位置重新投放。');
-            error.resumeIgnored = true;
-            if (usable(sample.position) && sample.position > 0) error.position = sample.position;
-            settleResumeWait('ignored', error);
-          } else if (resumeWait) {
-            // Begin another confirmation window instead of taking an unknown
-            // answer as proof the renderer stayed paused.
-            resumeWait.samples = 0;
-            resumeWait.startedAt = adapters.now();
+            // A pause, abort or newer resume settled this wait while the read
+            // was in flight; its outcome belongs to the old intent.
+            if (resumeWait !== idleWait || idleWait.done) {
+              await adapters.pause(POLL_MS, signal);
+              continue;
+            }
+            // Never re-cast over another source's content.
+            if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
+              settleResumeWait('cancelled');
+              throw takeover(currentPosition(adapters.now()));
+            }
+            // The renderer may have started while the position was being read.
+            // Only a definitive PLAYING or paused/stopped answer decides; a
+            // transition or a failed read proves nothing and must not preempt a
+            // renderer that is still starting.
+            let verdict = '';
+            try {
+              const xml = await command(endpoint, 'GetTransportInfo', { InstanceID: 0 }, signal);
+              verdict = String(xmlValue(xml, 'CurrentTransportState') ?? '').toUpperCase();
+            } catch (error) {
+              if (signal?.aborted) return;
+            }
+            if (signal?.aborted) return;
+            if (resumeWait !== idleWait || idleWait.done) {
+              await adapters.pause(POLL_MS, signal);
+              continue;
+            }
+            if (verdict === 'PLAYING') {
+              // Let the PLAYING progress check confirm real movement next poll
+              // rather than trusting the transport state alone.
+              idleWait.samples = 0;
+              idleWait.startedAt = adapters.now();
+            } else if (RESUME_IDLE_STATES.has(verdict)) {
+              const error = new Error('设备未继续播放，正在按暂停位置重新投放。');
+              error.resumeIgnored = true;
+              const position = Math.max(usable(sample.position) ? sample.position : 0,
+                idleWait.maxRel);
+              if (position > 0) error.position = position;
+              settleResumeWait('ignored', error);
+            } else {
+              // Begin another confirmation window instead of taking an unknown
+              // answer as proof the renderer stayed paused.
+              idleWait.samples = 0;
+              idleWait.startedAt = adapters.now();
+            }
           }
         }
       }

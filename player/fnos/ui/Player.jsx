@@ -61,6 +61,9 @@ export function Collection({player, refresh, busy, error}) {
 export function RemoteControls({status, control, stop, busy, title, clock}) {
   const {playback:p, sleep, zone} = status;
   const paused = p.state === 'paused';
+  // A NAS resume is still unconfirmed: keep the frozen pause UI, label it as
+  // recovering, and let the same button cancel the wait.
+  const resuming = paused && !!p.resuming;
   // A failed recovery keeps its queue: its play button retries from the
   // preserved progress instead of looking like an idle control.
   const failed = p.state === 'error' && !!p.ids?.length;
@@ -72,7 +75,11 @@ export function RemoteControls({status, control, stop, busy, title, clock}) {
     {queue && <>
       <div className="spread fn-transport">
         <button disabled={busy} aria-label="上一首" onClick={() => control('prev')}><SkipBack weight="fill"/></button>
-        <button disabled={busy} className="primary" aria-label={stopped?'继续播放':'暂停'} onClick={() => control(stopped?'resume':'pause')}>{stopped ? <Play weight="fill"/> : <Pause weight="fill"/>}</button>
+        <button disabled={busy} className="primary"
+          aria-label={resuming ? '取消恢复并保持暂停' : stopped ? '继续播放' : '暂停'}
+          onClick={() => control(resuming || !stopped ? 'pause' : 'resume')}>
+          {resuming || !stopped ? <Pause weight="fill"/> : <Play weight="fill"/>}
+        </button>
         <button disabled={busy} aria-label="下一首" onClick={() => control('next')}><SkipForward weight="fill"/></button>
         <button disabled={busy} aria-label="停止播放" onClick={stop}><Stop weight="fill"/></button>
       </div>
