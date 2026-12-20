@@ -1215,7 +1215,7 @@ test('真实 SOAP 音箱暂停再恢复：同一会话、无 Stop 与重投，�
 
   // A NAS pause uses AVTransport Pause and keeps the same session.
   engine.control('pause');
-  await delay(20);
+  for (let i = 0; i < 200 && !device.commands.includes('Pause'); i++) await delay(5);
   assert.equal(engine.playback.state, 'paused');
   assert.equal(device.commands.filter(name => name === 'Pause').length, 1);
   assert.equal(device.commands.includes('Stop'), false);
@@ -1255,7 +1255,8 @@ test('真实 SOAP 音箱暂停再恢复：同一会话、无 Stop 与重投，�
 });
 
 test('显式 NAS 继续被设备忽略时按暂停进度重投一次，保留队列与时限', async t => {
-  // The first resume is ignored. Only the fresh cast advances after its Seek.
+  // The first resume is ignored. Only the fresh cast advances after its Seek,
+  // and that real movement is what makes it report playing.
   const { engine, device, advance } = await soapFixture(t, {
     ignoreResume: 'same-uri', advance: 1, advanceFromPlay: 3,
   });
@@ -1493,6 +1494,54 @@ test('连续点击继续只发送一次恢复请求，期间不会重复 Play', 
   assert.equal(engine.playback.state, 'paused');
   assert.equal(output.calls.play.length, 1);
   engine.stop();
+});
+
+test('等待恢复时再次暂停并立即继续，旧的等待不会吞掉新的 Play', async t => {
+  let finishOld;
+  let finishNew;
+  let resumes = 0;
+  let report;
+  const output = fakeDlna({
+    play: (_track, _r, _v, signal, _s, _p, _sp, onState, controls) => {
+      report = onState;
+      controls.pause = async () => {};
+      controls.resume = () => {
+        resumes++;
+        return new Promise(done => { if (resumes === 1) finishOld = done; else finishNew = done; });
+      };
+      onState('playing');
+      onState('paused');
+      return once(signal, 'abort');
+    },
+  });
+  const { engine } = fixture(t, { output, speaker: dlna });
+  t.after(() => engine.stop());
+  void engine.start(['track-a']);
+  await settle();
+  assert.equal(engine.playback.state, 'paused');
+
+  engine.control('resume');
+  assert.equal(engine.playback.resuming, true);
+  // A new pause invalidates the pending attempt at once; the next continue is
+  // a fresh attempt with its own request, not a duplicate of the old one.
+  engine.control('pause');
+  engine.control('resume');
+  assert.equal(resumes, 2, '新暂停后继续不能复用旧的恢复等待');
+  assert.equal(engine.playback.resuming, true);
+
+  // The old attempt settling late must not end the newer wait.
+  finishOld(false);
+  await settle();
+  assert.equal(engine.playback.resuming, true);
+  assert.equal(engine.playback.state, 'paused');
+
+  finishNew(true);
+  report('playing');
+  await settle();
+  assert.equal(engine.playback.state, 'playing');
+  assert.equal(engine.playback.resuming, undefined);
+  // The same session kept playing; no second cast was requested.
+  assert.equal(output.calls.play.length, 1);
 });
 
 test('过期的继续忽略回调不会重投已经切换的下一首', async t => {

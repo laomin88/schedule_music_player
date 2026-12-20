@@ -165,7 +165,12 @@ test('切到 NAS 后台不暂停本机，也不请求任何 NAS 控制接口', a
   assert.equal(before.paused, false);
 
   await page.getByRole('button', { name: /NAS 后台/ }).click();
-  await page.waitForTimeout(900);
+  // Wait for real progress instead of a fixed wall-clock slice: under a loaded
+  // CI machine media decoding can lag well past 900 ms without ever pausing.
+  await page.waitForFunction(start => {
+    const media = document.querySelector('video');
+    return !!media && !media.paused && media.currentTime > start;
+  }, before.time, { timeout: 6000 });
   const after = await playing(page);
   assert.equal(after.paused, false, 'switching must not pause local playback');
   assert.ok(after.time > before.time, 'local progress must keep running');

@@ -831,7 +831,7 @@ export async function play(track, renderer, volume, signal, seconds, position = 
     // otherwise look like a successful recovery until the user notices.
     const verify = controls?.recover === true
       ? { startedAt: 0, valid: 0, missing: 0, stalled: 0, done: false,
-        baseRel: NaN, maxRel: -Infinity, sawPositive: false, trusted: false }
+        baseRel: NaN, sawPositive: false, trusted: false }
       : null;
     // An accepted NAS Pause may make the renderer report STOPPED before the
     // next transport poll. Remember the intent so that STOPPED is held as a
@@ -850,6 +850,9 @@ export async function play(track, renderer, volume, signal, seconds, position = 
     // pending target lets the first PLAYING confirmation restore the position.
     let resumePending = false;
     let resumeTarget = NaN;
+    // A resume Play was issued since the last pause. A later STOPPED that
+    // matches the end of this same track is a natural finish, not a pause.
+    let resumeTried = false;
     let playingSince = 0;
     let endured = false;
     let misses = 0;
@@ -1126,7 +1129,6 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         // The first reading after the re-cast is the baseline; the position
         // handed to Seek is not proof that the renderer actually advanced.
         verify.baseRel = rel;
-        verify.maxRel = rel;
         verify.valid = 1;
         calibrate(rel);
         return false;
@@ -1139,7 +1141,6 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         return false;
       }
       verify.valid++;
-      verify.maxRel = Math.max(verify.maxRel, rel);
       if (moved(rel, verify.baseRel)) {
         verify.done = true;
         calibrate(rel);
@@ -1174,6 +1175,7 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         resumeIntent++;
         resumePending = false;
         resumeTarget = NaN;
+        resumeTried = false;
         settleResumeWait('cancelled');
         resumeTask = null;
         // Mark first: the Pause command and the next transport poll race, and a
@@ -1204,6 +1206,7 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         const fromPause = paused || pauseRequested;
         if (fromPause) {
           resumePending = true;
+          resumeTried = true;
           // A pause not yet confirmed by a poll leaves the local sample behind
           // the real point; estimate forward while the renderer may still be
           // playing. A confirmed pause keeps its frozen, device-reported value.
@@ -1287,6 +1290,7 @@ export async function play(track, renderer, volume, signal, seconds, position = 
         // may not have reached the paused branch yet, so gate on the wait
         // itself instead of the local paused flag.
         const resume = resumeWait && !resumeWait.done ? resumeWait : null;
+        const intentAtPoll = resumeIntent;
         if (resume && resume.epoch !== resumePollEpoch) {
           await adapters.pause(POLL_MS, signal);
           continue;
@@ -1311,6 +1315,12 @@ export async function play(track, renderer, volume, signal, seconds, position = 
           if (paused) {
             const read = await readPosition();
             if (signal?.aborted) return;
+            // A pause or newer resume that arrived during the read owns the
+            // session now; this old confirmation must not calibrate or seek.
+            if (intentAtPoll !== resumeIntent) {
+              await adapters.pause(POLL_MS, signal);
+              continue;
+            }
             if (read?.uri && !sameTrackUrl(read.uri, media.url)) {
               // Paused time is not playback: report the frozen position.
               throw takeover(currentPosition(adapters.now()));
@@ -1438,6 +1448,23 @@ export async function play(track, renderer, volume, signal, seconds, position = 
               return;
             }
           }
+        } else if (paused && resumeTried && resumeWait?.sawPlaying) {
+          // The renderer reported PLAYING for our resume and is now STOPPED,
+          // which may be the track reaching its end. Only a trusted same-track
+          // reading at the end proves a natural finish; an early stop, an
+          // unreadable position or a taken over renderer stays paused and is
+          // never re-cast over the user's pause. A STOPPED that still predates
+          // the resume Play is left to the resume confirmation below.
+          resumeTried = false;
+          const verdict = await classifyStopped();
+          if (verdict.verdict === 'abort') return;
+          if (verdict.verdict === 'foreign') throw takeover(verdict.position);
+          if (verdict.verdict === 'end') {
+            natural = true;
+            return;
+          }
+          resumePending = false;
+          resumeTarget = NaN;
         }
       }
       // An accepted NAS Play that the renderer never follows with PLAYING is
