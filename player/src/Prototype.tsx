@@ -761,10 +761,10 @@ interface NasHost {
   refresh: () => Promise<void>;
   render: (player: {
     current: Track | null; tracks: Track[]; queue: Track[]; playlists: Playlist[];
-    playing: boolean; time: number; rate: number; playMode: PlayMode;
+    playing: boolean;
     favorites: Set<string>; favorite: (id: string) => void;
     openLibrary: () => void; openPlaylists: () => void; add: () => void;
-    play: (id: string, position?: number, speed?: number, ids?: string[], mode?: PlayMode) => void;
+    play: (id: string) => void;
     playInQueue: (id: string) => void;
     pause: () => void;
   }) => React.ReactNode;
@@ -811,8 +811,10 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       localStorage.setItem("ty-fnos-favorites", JSON.stringify([...favorites].filter(id => id.startsWith("nas-"))));
     } catch { /* Private browsing. */ }
   }, [favorites]);
+  // The fnos shell only hides this UI. The media element and every timer stay
+  // mounted, so local playback and schedules keep running independently of
+  // the NAS board.
   const background = fnos?.background ?? false;
-  const handoff = useRef<{id: string; position: number} | null>(null);
   const [filter, setFilter] = useState<"all" | "fav">("all");
 
   const [mode, setMode] = useState<Mode>("listen");
@@ -1107,8 +1109,8 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
   // Refresh the NAS library from the host catalog. When the refreshed catalog
   // no longer contains the selected NAS track, cancel the playback that was
-  // waiting on it (metadata wait, play intent, scheduled limit, handoff) before
-  // the selection falls back to another track, so the fallback cannot start
+  // waiting on it (metadata wait, play intent, scheduled limit) before the
+  // selection falls back to another track, so the fallback cannot start
   // playing in its place.
   const catalog = fnos?.catalog;
   const lastCatalog = useRef(catalog);
@@ -1128,7 +1130,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     pauseMedia();
     pendingPlayRef.current = null;
     setPlayLimit(null);
-    if (handoff.current?.id === currentId) handoff.current = null;
     setSelectedId("");
   }, [catalog, currentId, pauseMedia, setPlayLimit]);
 
@@ -1154,11 +1155,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
     el.load();
 
     const onLoadedMetadata = () => {
-      if (handoff.current?.id === current.id) {
-        el.currentTime = handoff.current.position;
-        handoff.current = null;
-      }
-      // Use the latest intent after a handoff or a change of playback target.
+      // Use the latest intent after a change of playback target.
       if (playIntentRef.current) {
         playIntentRef.current = false;
         void handlePlayRef.current();
@@ -1215,7 +1212,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
 
   const handlePlay = useCallback(async (): Promise<boolean> => {
     const el = audioRef.current;
-    if (background || !el || !current) return false;
+    if (!el || !current) return false;
     // Remember which run this attempt belongs to, so a late rejection from a
     // replaced track/task cannot clear or report against the new one.
     const pendingAtStart = pendingPlayRef.current;
@@ -1266,7 +1263,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       }
       return false;
     }
-  }, [current, showToast, background, nasStream]);
+  }, [current, showToast, nasStream]);
   // Keep addTracks stable across track changes: handlePlay depends on the
   // current track, so callers hold the latest implementation through a ref.
   const handlePlayRef = useRef(handlePlay);
@@ -1837,7 +1834,6 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         return { ...prev, fired, schedules: nextSchedules };
       });
 
-      if (background) return;
       if (closedNow) {
         showToast("定时关闭优先", "到点的定时任务本次已跳过。");
         return;
@@ -1874,7 +1870,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
       document.removeEventListener("visibilitychange", onVisibility);
       window.removeEventListener("pageshow", tick);
     };
-  }, [commitScheduleStore, setPlayLimit, showToast, background, pauseMedia]);
+  }, [commitScheduleStore, setPlayLimit, showToast, pauseMedia]);
 
   /* ------------------------------ queue logic ------------------------------ */
 
@@ -3414,7 +3410,7 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
   return (
     <>
     {fnos?.render({
-      current, tracks, queue: queueTracks, playlists, playing: playing || buffering, time, rate, playMode,
+      current, tracks, queue: queueTracks, playlists, playing: playing || buffering,
       favorites, favorite: toggleFavorite,
       openLibrary: () => openSheet("library"), openPlaylists: openMyPlaylists, add: () => openSheet("add"),
       playInQueue: (id) => playTrack(id),
@@ -3424,18 +3420,9 @@ export default function Prototype({ fnos }: { fnos?: NasHost } = {}) {
         setPlayLimit(null);
         setSheet(null);
       },
-      play: (id, position, speed, ids, remoteMode) => {
-        if (speed) setRate(speed);
-        if (position !== undefined) {
-          if (id === currentId) seekTo(position);
-          else handoff.current = {id, position};
-        }
-        if (ids?.includes(id)) {
-          if (remoteMode) setPlayMode(remoteMode);
-          applyQueue({ playlistId: "nas-queue", trackIds: ids });
-          playTrack(id);
-        } else playFromLibrary(id);
-      },
+      // Local playback of an authorized NAS track. There is no cross-device
+      // relay: this only starts this device's own player.
+      play: (id) => playFromLibrary(id),
     })}
     <div className="ty-root" hidden={background} style={{ "--ty-scale": scale } as CSSProperties}>
       <div className="ty-stage">

@@ -26,8 +26,11 @@
   aside button { width:100% }
   aside h2 { margin:4px 0 }
   .now,.details,article { min-width:0; overflow-wrap:anywhere }
-  .output { background:#ffffffc9; padding:14px; border-radius:16px }
-  .output b { flex:1; text-align:left; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; color:#412c5d }
+  .output { background:#ffffffc9; padding:14px; border-radius:16px; display:flex; align-items:center; gap:10px; text-align:left }
+  .output .output-text { flex:1; min-width:0; display:grid; gap:1px; text-align:left }
+  .output .output-text small { font-size:12px; line-height:1.4; color:#71628a; margin:0; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+  .output b { display:block; white-space:nowrap; text-overflow:ellipsis; overflow:hidden; color:#412c5d; font-size:14px }
+  .output .output-volume { font-size:13px; color:#6c4b9c; font-variant-numeric:tabular-nums; flex-shrink:0 }
   .spinning { animation:fn-rotate 18s linear infinite }
 
   @media(prefers-reduced-motion:reduce) { .spinning { animation:none } }
@@ -70,7 +73,9 @@
   .issues div { display:flex; gap:6px; margin:5px 0 }
   details { margin-top:10px }
   summary { font-weight:600; cursor:pointer }
-  @media(max-width:680px) {
+  /* Keep the NAS board single-column until the desktop split starts, so the
+     output card and transport row never get squeezed around 681–759px. */
+  @media(max-width:759px) {
     header { margin-bottom:14px }
     .layout { grid-template-columns:1fr; gap:14px }
     aside { position:static; grid-template-columns:88px 1fr; padding:16px; gap:14px; text-align:left; align-items:center; justify-items:start }
@@ -112,9 +117,9 @@ html[data-fnos] .sheet-content > .ty-sheet-scroll { position:static; overflow:vi
 .nas-board aside { gap:15px }
 .nas-board aside img { width:min(75%,215px) }
 .nas-board .primary { white-space:nowrap; flex-shrink:0 }
-.fn-send,.fn-controls { width:100%; grid-column:1/-1; overflow-wrap:anywhere }
-.fn-send small { margin-top:6px }
-.fn-controls { text-align:left; font-size:14px }
+.fn-controls { width:100%; grid-column:1/-1; overflow-wrap:anywhere; text-align:left; font-size:14px }
+.fn-controls .fn-transport { display:grid; grid-template-columns:repeat(4,minmax(0,1fr)); gap:7px }
+.fn-controls .fn-transport button { width:100%; padding:10px 0 }
 .fn-controls .spread button { grid-column:auto }
 .fn-controls label { display:block; margin-top:12px }
 .fn-controls summary { text-align:center; color:#654096 }
@@ -204,3 +209,34 @@ html[data-fnos] .sheet-content > .ty-sheet-scroll { position:static; overflow:vi
 .device small { margin:0 }
 .device button,.connect { flex-shrink:0 }
 .connection { font-size:14px; color:#5932a1; overflow-wrap:anywhere; margin:12px 0 }
+
+.fn-output-summary { display:flex; align-items:center; justify-content:space-between; gap:10px; padding:12px 14px; border-radius:14px; background:#f5f0ff; margin-bottom:12px }
+.fn-output-summary > span { min-width:0 }
+.fn-output-summary small { margin:0 }
+.fn-output-summary b { overflow-wrap:anywhere }
+.fn-output-summary .fn-output-volume { color:var(--purple); font-weight:600; font-variant-numeric:tabular-nums; flex-shrink:0 }
+.fn-output-tabs { display:grid; grid-template-columns:1fr 1fr; gap:6px; background:#f1ebff; padding:4px; border-radius:13px; margin-bottom:14px }
+.fn-output-tabs button { padding:9px 6px; border-radius:10px; color:#6d5a86; font-size:14px; white-space:nowrap; overflow:hidden; text-overflow:ellipsis }
+.fn-output-tabs button[aria-pressed=true] { background:white; color:var(--purple); box-shadow:0 1px 5px #57399720 }
+.fn-output-tabs button:hover { background:#e9dcff }
+.fn-output-search { background:#f7f3ff; border-radius:16px; padding:14px; margin-bottom:14px }
+.fn-output-search strong { display:flex; align-items:center; gap:6px; color:#563099; overflow-wrap:anywhere }
+.fn-output-search .spread { align-items:center }
+.fn-output-search .primary { flex-shrink:0 }
+.fn-output-state { font-size:13px; color:#66577c; background:#fff; border-radius:11px; padding:10px 12px; margin:10px 0 0; overflow-wrap:anywhere }
+.fn-output-devices { margin-top:10px; display:grid; gap:6px }
+.fn-output-devices .device { display:flex; align-items:center; width:100%; text-align:left; gap:8px; padding:10px 12px; border-radius:12px; background:white; color:#3d2b56; border:1px solid transparent; overflow-wrap:anywhere }
+.fn-output-devices .device span { flex:1; min-width:0 }
+.fn-output-devices .device b { display:block; overflow-wrap:anywhere }
+.fn-output-devices .device small { margin:0; overflow-wrap:anywhere }
+.fn-output-devices .device[aria-pressed=true] { border-color:#b993f2; background:#f3ecff; color:#5a2ea6 }
+.fn-output-devices .device svg { color:var(--purple); flex-shrink:0 }
+.fn-output-tip { margin-top:6px }
+.fn-output-notice { background:#eefaf4; color:#1f7a57; border-radius:12px; padding:9px 11px; font-size:13px; line-height:1.55; grid-column:1/-1; text-align:left; overflow-wrap:anywhere }
+.fn-dlna-note { color:#7b5aae; margin-top:8px; font-size:12px }
+@media(max-width:520px) {
+  .fn-output-tabs { grid-template-columns:1fr }
+  .fn-output-search .spread { flex-direction:column }
+  .fn-output-search .primary { width:100% }
+  .fn-output-summary { align-items:flex-start }
+}

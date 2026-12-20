@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState } from 'react';
-import { ArrowClockwise, FolderOpen, FolderPlus, Headphones, Play, Playlist, Plus, MusicNotes, MagnifyingGlass } from '@phosphor-icons/react';
+import { ArrowClockwise, FolderOpen, FolderPlus, Play, Playlist, Plus, MusicNotes, MagnifyingGlass } from '@phosphor-icons/react';
 import { MAX_PLAYLIST_ITEMS } from '../../src/playlists';
 import { KeyboardInput } from '../../src/native/runtime';
 import { listenForFolders, pickFolders } from './folderAccess';
@@ -58,7 +58,7 @@ export function useFolderPicker(refresh, changeFolder) {
 }
 
 export function Library({library, picker, folder, changeFolder, query, search, busy, reload,
-  local, play, plan, createPlaylist}) {
+  play, plan, createPlaylist}) {
   const {tracks, warnings} = library;
   const [limit, setLimit] = useState(100);
   const options = useMemo(() => folderOptions(library), [library]);
@@ -82,14 +82,12 @@ export function Library({library, picker, folder, changeFolder, query, search, b
     <Filters options={options} selected={selected} changeFolder={changeFolder} query={query} search={search}/>
     {selected && !!ids.length && (ids.length <= MAX_PLAYLIST_ITEMS ?
       <div className="fn-folder-actions">
-        <button disabled={disabled} onClick={()=>local(ids[0],ids)}><Headphones/>本机播放</button>
         <button disabled={disabled} onClick={()=>play({ids})}><Play weight="fill"/>NAS 播放</button>
         <button disabled={disabled} onClick={()=>createPlaylist({name:folderPlaylistName(selected), ids, folder, query})}><Playlist/>新建歌单</button>
         <button disabled={disabled} onClick={()=>plan({ids,playlistName:name})}><Plus/>新建计划</button>
       </div> : <small>整组播放、新建歌单或计划最多 500 首，请选择子文件夹或搜索。</small>)}
     {filtered.slice(0,limit).map(t => <article className="spread" key={t.id}><MusicNotes/>
       <div className="details">{t.title}<small>{t.folder}</small></div>
-      <button aria-label={'本机播放 ' + t.title} title="本机播放" onClick={() => local(t.id)}><Headphones/></button>
       <button aria-label={'NAS 播放 ' + t.title} title="NAS 播放" onClick={() => play({id:t.id})}><Play weight="fill"/></button>
     </article>)}
     {!filtered.length && <div className="empty">{query ? '没有匹配的曲目' : selected ? '此文件夹中没有可播放的作品' : '请选择包含音视频的 NAS 文件夹'}</div>}

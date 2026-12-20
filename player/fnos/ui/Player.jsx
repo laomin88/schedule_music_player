@@ -1,12 +1,10 @@
-import { useEffect, useRef, useState } from 'react';
+import { useState } from 'react';
 import {
   ArrowClockwise, CaretRight, HardDrives, Headphones, Heart, ListNumbers, MagnifyingGlass,
   MusicNote, Pause, Play, Playlist, Plus, SkipBack, SkipForward, Stop, Timer, Waveform,
 } from '@phosphor-icons/react';
 
 const modes = { normal:'顺序播放', shuffle:'随机播放', 'repeat-one':'单曲循环', 'repeat-all':'列表循环' };
-export const toNAS = id => id?.replace(/^nas-/, '');
-export const fromNAS = id => 'nas-' + id;
 const elapsed = seconds => Math.floor(seconds/60) + ':' + String(Math.floor(seconds%60)).padStart(2, '0');
 
 export function Switch({background, toggle, playing, remote}) {
@@ -60,16 +58,21 @@ export function Collection({player, refresh, busy, error}) {
   </aside>;
 }
 
-export function RemoteControls({status, control, stop, busy, title, local, clock}) {
+export function RemoteControls({status, control, stop, busy, title, clock}) {
   const {playback:p, sleep, zone} = status;
   const paused = p.state === 'paused';
+  // A failed recovery keeps its queue: its play button retries from the
+  // preserved progress instead of looking like an idle control.
+  const failed = p.state === 'error' && !!p.ids?.length;
+  const stopped = paused || failed;
   const queue = p.ids && !p.sample;
+  const dlna = p.outputType === 'dlna';
   const [minutes, setMinutes] = useState(30);
   return <div className="fn-controls">
     {queue && <>
-      <div className="spread">
+      <div className="spread fn-transport">
         <button disabled={busy} aria-label="上一首" onClick={() => control('prev')}><SkipBack weight="fill"/></button>
-        <button disabled={busy} className="primary" aria-label={paused?'继续播放':'暂停'} onClick={() => control(paused?'resume':'pause')}>{paused ? <Play weight="fill"/> : <Pause weight="fill"/>}</button>
+        <button disabled={busy} className="primary" aria-label={stopped?'继续播放':'暂停'} onClick={() => control(stopped?'resume':'pause')}>{stopped ? <Play weight="fill"/> : <Pause weight="fill"/>}</button>
         <button disabled={busy} aria-label="下一首" onClick={() => control('next')}><SkipForward weight="fill"/></button>
         <button disabled={busy} aria-label="停止播放" onClick={stop}><Stop weight="fill"/></button>
       </div>
@@ -86,11 +89,14 @@ export function RemoteControls({status, control, stop, busy, title, local, clock
         <select aria-label="后台播放模式" value={p.mode} disabled={busy} onChange={e=>control('mode',e.target.value)}>
           {Object.entries(modes).map(([mode,label]) => <option value={mode} key={mode}>{label}</option>)}
         </select>
-        <select aria-label="后台倍速" value={p.speed} disabled={busy} onChange={e=>control('speed',+e.target.value)}>
+        <select aria-label="后台倍速" value={p.speed} disabled={busy || dlna}
+          title={dlna ? 'DLNA 输出仅支持原速' : undefined}
+          onChange={e=>control('speed',+e.target.value)}>
           {[0.75,1,1.25,1.5,1.75,2].map(n => <option value={n} key={n}>{n} 倍速</option>)}
         </select>
       </div>
-      <button disabled={busy} onClick={local}><Headphones/>转到本机接着听</button>
+      {failed && <small className="fn-dlna-note" role="alert">播放未成功，已保留队列和进度。点「继续播放」可重试。</small>}
+      {dlna && <small className="fn-dlna-note">DLNA 仅支持原速；进度为估算，定位取决于设备。</small>}
     </>}
     {p.sample && <button onClick={stop}>停止试听</button>}
     <details>
@@ -102,17 +108,4 @@ export function RemoteControls({status, control, stop, busy, title, local, clock
       {sleep && <button disabled={busy} onClick={() => control('sleep', null)}>取消定时</button>}
     </details>
   </div>;
-}
-
-// Wait for the local media controls to be active before asking them to play.
-export function LocalHandoff({request, done, player}) {
-  const consumed = useRef(null);
-  useEffect(() => {
-    if (request && request !== consumed.current) {
-      consumed.current = request;
-      player.play(...request);
-      done(null);
-    }
-  }, [request, done, player]);
-  return null;
 }

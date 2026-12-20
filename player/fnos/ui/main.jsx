@@ -1,8 +1,8 @@
 import { useEffect, useMemo, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Alarm, ArrowClockwise, Headphones, Playlist, Bluetooth, CaretRight, Clock, ClockCounterClockwise,
-  PencilSimple, Play, Plus, SpeakerHigh, Trash, Waveform, X, WarningCircle, MagnifyingGlass,
+  Alarm, Playlist, CaretRight, Clock, ClockCounterClockwise,
+  PencilSimple, Play, Plus, SpeakerHigh, Trash, Waveform, X,
 } from '@phosphor-icons/react';
 import { REPEAT_OPTIONS, WEEKDAY_LABELS, pad2, repeatLabel } from '../../src/schedule';
 import { MAX_PLAYLIST_ITEMS, MAX_PLAYLIST_NAME, validatePlaylistName } from '../../src/playlists';
@@ -10,7 +10,10 @@ import { KeyboardInput } from '../../src/native/runtime';
 import Prototype from '../../src/Prototype';
 import '../../src/prototype.css';
 import '../../src/native/native.css';
-import { Switch, Collection, LocalHandoff, RemoteControls, fromNAS, toNAS } from "./Player";
+import { Switch, Collection, RemoteControls } from "./Player";
+import { switchTarget } from './session.mjs';
+import { nasPlaylists, sampleTrackFor } from './board.mjs';
+import { OutputPanel } from './Output';
 import { Library, TrackPicker, useFolderPicker } from './Library';
 import { isCallback, finishFolderAccess } from './folderAccess';
 import './style.css';
@@ -40,101 +43,6 @@ function Modal({ title, close, children, error }) {
     {children}
     {error && <p role="alert">{error}</p>}
   </dialog>;
-}
-
-function Output({ status, saving, save, sampleTrack }) {
-  const [address, choose] = useState(status.speaker?.address || '');
-  const [volume, change] = useState(status.volume);
-  const [info, setInfo] = useState(null);
-  const [nearby, setNearby] = useState(null);
-  const [operation, setOperation] = useState('');
-  const [error, setError] = useState('');
-  const [message, setMessage] = useState('');
-  const selected = info?.speakers.find(s => s.address === address);
-  const busy = saving || !!operation;
-
-  async function request(label, task) {
-    setOperation(label);
-    setError('');
-    setMessage('');
-    try { await task(); }
-    catch (e) { setError(e.message); }
-    finally { setOperation(''); }
-  }
-  function inspect() {
-    return request('正在检测 NAS 蓝牙…', async () => {
-      setNearby(null);
-      setInfo(await api('inspect', {}));
-    });
-  }
-  useEffect(() => { void inspect(); }, []);
-
-  function search() {
-    return request('NAS 正在搜索附近的音箱，约需 10 秒…', async () => {
-      setNearby(null);
-      setNearby(await api('discover', {}));
-    });
-  }
-  function connect(device, pair) {
-    return request((pair ? '正在配对并连接 ' : '正在连接 ') + device.name + '…', async () => {
-      let result;
-      try {
-        result = await api('connect', { address: device.address, pair });
-      } catch (e) {
-        // Pairing may have completed even when the playback channel isn't ready.
-        const latest = await api('inspect', {}).catch(() => null);
-        if (latest) {
-          setInfo(latest);
-          if (latest.speakers.some(s => s.address === device.address)) choose(device.address);
-        }
-        throw e;
-      }
-      setInfo(result);
-      choose(device.address);
-      setNearby(null);
-      setMessage('已连接 ' + device.name + '，保存后将用于后续播放。');
-    });
-  }
-  const candidates = nearby?.filter(d => !info.speakers.some(s => s.address === d.address));
-  return <>
-    <div className="discover">
-      <div className="spread">
-        <strong><Bluetooth weight="bold"/>附近的音箱</strong>
-        <button className="primary" disabled={busy || !info?.canSearch} onClick={search}>
-          <MagnifyingGlass/>{nearby ? '重新搜索' : '搜索设备'}
-        </button>
-      </div>
-      <small>让音箱靠近 NAS 并进入配对模式。请按名称和地址末尾确认自己的设备。</small>
-      {candidates && !candidates.length && <small>没有发现新音箱，请检查音箱是否已连接到其他设备。</small>}
-      {candidates?.map(device => <div className="spread device" key={device.address}>
-        <span>{device.name}<small>{device.address.slice(-5)}</small></span>
-        <button disabled={busy} onClick={() => connect(device, true)}>配对并连接</button>
-      </div>)}
-    </div>
-    {(operation || message) && <p className="connection" role="status">{operation || message}</p>}
-    {error && <p role="alert">{error}</p>}
-    <div className="spread"><strong>已配对的音箱</strong>
-      <button disabled={busy} onClick={inspect}><ArrowClockwise/>重新检测</button>
-    </div>
-    {info?.speakers.length ? <div className="spread">
-      <select aria-label="蓝牙音箱" value={selected ? address : ''} disabled={busy}
-        onChange={e => { choose(e.target.value); setMessage(''); setError(''); }}>
-        <option value="">请选择蓝牙音箱</option>
-        {info.speakers.map(s => <option key={s.address} value={s.address}>{s.name} · {s.address.slice(-5)} · {s.connected ? '已连接' : '待连接'}</option>)}
-      </select>
-      {selected && !selected.connected && <button className="connect" disabled={busy} onClick={() => connect(selected, false)}>连接</button>}
-    </div> : info && <small>暂无已配对的音箱</small>}
-    {!!info?.issues.length && <div className="issues">
-      {info.issues.map(issue => <div key={issue}><WarningCircle/>{issue}</div>)}
-    </div>}
-    <label className="spread"><span><SpeakerHigh/>播放音量</span>{volume}%</label>
-    <input type="range" aria-label="播放音量" min="1" max="100" value={volume} onChange={e => change(+e.target.value)}/>
-    <small>保存后从下次播放生效。{sampleTrack ? <>试听《{sampleTrack.title}》会替换当前播放，持续 5 秒，音量最高为 15%。</> : "请先添加 NAS 曲目再试听。"}</small>
-    <footer>
-      <button disabled={!sampleTrack || !selected || busy || !!info.issues.length} onClick={() => save(address, volume, sampleTrack.id)}><Play/>保存并试听</button>
-      <button className="primary" disabled={!selected || busy} onClick={() => save(address, volume)}>保存设置</button>
-    </footer>
-  </>;
 }
 
 const actions = {play:'指定曲目或歌单', 'play-current':'播放当前队列', pause:'暂停播放', stop:'停止播放', prev:'上一首', next:'下一首'};
@@ -208,7 +116,7 @@ function Editor({ item, selection, status, library, playlists, save, busy }) {
       </label>}
       {draft.playlistName && <small>已选来源 · {draft.playlistName}</small>}
       <TrackPicker library={library} ids={draft.ids} onChange={ids => patch({playlistName:undefined, ids})}/>
-      {!status.speaker && <small>还没有选择音箱。请在计划开始前设置蓝牙输出。</small>}
+      {!status.speaker && <small>还没有选择播放输出。请在计划开始前设置 DLNA 或蓝牙输出。</small>}
     </>}
     <footer><button className="primary" disabled={busy}>保存并启用</button></footer>
   </form>;
@@ -219,29 +127,61 @@ function App() {
   const [status, setStatus] = useState(null);
   const [library, setLibrary] = useState(null);
   const [background, setBackground] = useState(false);
-  const [request, transfer] = useState(null);
   const [tab, select] = useState(0);
   const [modal, show] = useState(null);
   const [error, fail] = useState('');
   const [offline, setOffline] = useState('');
   const [query, set] = useState('');
   const [busy, lock] = useState(false);
+  const [notice, announce] = useState('');
 
   const [folder, setFolder] = useState('');
   function changeFolder(value) { setFolder(value); set(''); }
-  function open(type, item, selection) { show(type ? { type, item, selection } : null); fail(''); }
+  function open(type, item, selection) {
+    show(type ? { type, item, selection } : null);
+    fail('');
+    announce('');
+  }
   function accept(s) { setStatus(prev => !prev || s.now >= prev.now ? s : prev); }
   function acceptLibrary(next) {
     setLibrary(prev => !prev || next.version >= prev.version ? next : prev);
   }
+  const statusRef = useRef(null);
+  const [pulse, setPulse] = useState(0);
+  useEffect(() => { statusRef.current = status; }, [status]);
   useEffect(() => {
+    const wake = () => { if (document.visibilityState === 'visible') setPulse(n => n + 1); };
+    document.addEventListener('visibilitychange', wake);
+    return () => document.removeEventListener('visibilitychange', wake);
+  }, []);
+  useEffect(() => {
+    let live = true;
+    let timer = null;
+    let latest = null;
+    // NAS casting is watched closely, including a pause made on the speaker, so
+    // the hardware key shows up within about a second. One timer at a time:
+    // cleanup cancels the pending poll and stale responses are ignored.
+    const delay = () => {
+      const playback = latest?.playback ?? statusRef.current?.playback;
+      return background && playback?.outputType === 'dlna' &&
+        ['connecting', 'playing', 'paused'].includes(playback.state) ? 1000 : 3000;
+    };
     async function poll() {
-      try { accept(await api('status')); setOffline(''); } catch (e) { setOffline(e.message); }
+      try {
+        const next = await api('status');
+        if (!live) return;
+        latest = next;
+        accept(next);
+        setOffline('');
+      } catch (e) {
+        if (!live) return;
+        setOffline(e.message);
+      }
+      if (live) timer = setTimeout(poll, delay());
     }
     poll();
-    const timer = setInterval(poll, 3000);
-    return () => clearInterval(timer);
-  }, []);
+    return () => { live = false; clearTimeout(timer); };
+  }, [background, pulse]);
   useEffect(() => {
     if (!status || (library && status.libraryVersion <= library.version)) return;
     api('library').then(acceptLibrary).catch(e => fail(e.message));
@@ -251,11 +191,19 @@ function App() {
     try { await task(); } catch(e) { fail(e.message); }
     finally { lock(false); }
   }
-  const output = () => open('蓝牙输出');
-  const saveOutput = (address, volume, sampleId) => work(async () => {
-    accept(await api('output', { address, volume }));
+  useEffect(() => {
+    if (!notice) return;
+    const timer = setTimeout(() => announce(''), 6000);
+    return () => clearTimeout(timer);
+  }, [notice]);
+  const output = () => open('播放输出');
+  const saveOutput = (body, sampleId, name) => work(async () => {
+    accept(await api('output', body));
     if (sampleId) accept(await api('sample', { id: sampleId }));
     open(null);
+    announce(sampleId
+      ? `已保存并试听：${name || '所选音箱'}。`
+      : `已保存播放输出：${name || (body.type === 'dlna' ? 'DLNA 设备' : '蓝牙音箱')}。下次播放生效。`);
   });
   const act = (route, body = {}) => work(async () => { accept(await api(route, body)); open(null); });
   const savePlaylist = body => work(async () => {
@@ -278,47 +226,28 @@ function App() {
   const control = (action,value) => act('control',{action,value});
   const play = body => status.speaker ? act('play',body) : output();
   const { speaker, volume, schedules, playback, events, zone } = status;
+  const selectedDlna = speaker?.type === 'dlna';
+  const playbackDlna = playback.outputType === 'dlna' || (playback.outputType == null && selectedDlna);
+  const outputName = speaker?.name || '';
   const current = playback.state === 'playing' || playback.state === 'connecting';
   const paused = playback.state === 'paused';
   const title = id => available.get(id)?.title || '曲目已失效';
   const next = schedules.filter(s => s.next).sort((a,b) => a.next-b.next)[0];
   const render = player => {
-    function toggle(remote) {
-      if (remote === background) return;
-      if (remote) player.pause();
-      open(null);
-      setBackground(remote);
-    }
-    function local(id, ids) {
-      transfer([fromNAS(id), ids ? 0 : undefined, undefined, ids?.map(fromNAS), ids ? 'normal' : undefined]);
-      toggle(false);
-    }
-    const receive = () => work(async () => {
-      if (!playback.ids?.every(id => available.has(id))) throw new Error('请刷新 NAS 曲库后再试。');
-      const paused = await api('control',{action:'pause', value:playback.ids[playback.index]});
-      accept(paused);
-      const {ids,index,position,speed,mode} = paused.playback;
-      transfer([fromNAS(ids[index]),position,speed,ids.map(fromNAS),mode]);
-      toggle(false);
-    });
+    // Only the visible interface changes. Neither player is paused, resumed or
+    // modified, so a local track and the NAS queue can keep playing at once.
+    const toggle = remote => switchTarget(remote, { background, setBackground, close: () => open(null) });
     const header = <Switch background={background} toggle={toggle} playing={player.playing} remote={current}/>;
     if (!background) return <>
       {header}
-      <LocalHandoff player={player} request={request} done={transfer}/>
       <Collection player={player} busy={busy} refresh={reload} error={offline || error}/>
     </>;
-    const playlists = [...library.playlists, ...player.playlists].map(list => {
-      const onNas = !!list.ids;
-      const source = onNas ? 'NAS' : '本机';
-      const ids = list.ids ?? list.items.map(t => toNAS(t.trackId));
-      const reason = !ids.length ? '空歌单' : ids.length > MAX_PLAYLIST_ITEMS ? '超过 500 首' :
-        ids.some(id => !available.has(id)) ? (onNas ? '含失效曲目' : '含本机或失效曲目') : '';
-      return {...list, ids, onNas, source, key:source + list.id, reason};
-    });
-    const eligible = player.queue.map(t=>toNAS(t.id)).filter(id=>available.has(id));
-    const selected = toNAS(player.current?.id);
-    const ids = eligible.length <= 500 ? eligible : [selected];
-    const index = ids.indexOf(selected);
+    // The NAS board uses only NAS playlists and NAS catalog tracks. Local
+    // playlists, the local queue and the local player never reach this panel.
+    const playlists = nasPlaylists(library, available);
+    // Sampling uses the NAS queue's current track or the first NAS catalog
+    // track; it must never reach into the local player.
+    const sampleTrack = sampleTrackFor(available, playback, tracks);
     return <>
     {header}
     <div className="nas-board"><main>
@@ -331,19 +260,26 @@ function App() {
       <aside>
         <img src={disc} alt="" className={playback.state === 'playing' ? 'spinning' : ''}/>
         <div className="now">
-          <small>{paused ? '已暂停' : current ? (playback.state === 'playing' ? '正在播放' : '正在连接音箱') : '蓝牙播放'}</small>
+          <small>{paused ? '已暂停' : current
+            ? (playback.state === 'playing' ? '正在播放' + (playbackDlna ? ' · DLNA' : '') : '正在连接' + (playbackDlna ? ' DLNA 设备' : '蓝牙音箱'))
+            : speaker ? (selectedDlna ? 'DLNA 播放' : '蓝牙播放') : '选择播放输出'}</small>
           <h2>{current || paused ? playback.title : playback.state === 'error' ? '播放未成功' : next ? '等待播放计划' : '等待播放'}</h2>
-          <small>{current || paused ? playback.speaker : playback.message || (next ? '下次执行　' + clock(next.next, zone, true) : '关掉页面，计划仍会运行')}</small>
+          <small>{current || paused ? playback.speaker : playback.message || (speaker
+            ? `已选输出：${outputName}${next ? ' · 下次执行 ' + clock(next.next, zone, true) : ' · 关掉页面，计划仍会运行'}`
+            : next ? '下次执行　' + clock(next.next, zone, true) : '关掉页面，计划仍会运行')}</small>
         </div>
-        <button className="output" onClick={output}><Bluetooth weight="bold"/><b>{speaker?.name || '设置蓝牙音箱'}</b>{speaker && volume + '%'}<CaretRight/></button>
-        {!current && <div className="fn-send">
-          {index >= 0 && available.has(selected) ? <>
-            <button className="primary" disabled={busy} onClick={() => play({ids,index,position:player.time,speed:player.rate,mode:player.playMode})}>
-              <Play weight="fill"/>在 NAS 接着播放</button>
-            <small>{player.current.title} · {ids.length} 首{eligible.length > 500 ? ' · 队列过长，仅播放当前曲目' : eligible.length !== player.queue.length ? ' · 已排除本机或失效曲目' : ''}</small>
-          </> : <small>本机文件和链接仅在当前设备播放。可将文件放进 NAS 的 Music 目录，再刷新曲库。</small>}
-        </div>}
-        <RemoteControls status={status} busy={busy} control={control} title={title} stop={() => act('stop')} local={receive} clock={clock}/>
+        <button className="output" onClick={output}
+          aria-label={speaker ? `播放输出设置，当前 ${outputName}` : '设置播放输出，支持 DLNA 和蓝牙'}>
+          <SpeakerHigh weight="bold"/>
+          <span className="output-text">
+            <small>播放输出{speaker ? ' · ' + (selectedDlna ? 'DLNA' : '蓝牙') : ''}</small>
+            <b>{speaker ? outputName : '选择音箱或电视'}</b>
+          </span>
+          {speaker && <span className="output-volume">{volume}%</span>}
+          <CaretRight/>
+        </button>
+        {notice && <p className="fn-output-notice" role="status">{notice}</p>}
+        <RemoteControls status={status} busy={busy} control={control} title={title} stop={() => act('stop')} clock={clock}/>
       </aside>
       <section>
         <nav>{tabs.map((t,i) => <button key={t} aria-pressed={tab === i} onClick={() => select(i)}>{t}</button>)}</nav>
@@ -367,22 +303,19 @@ function App() {
           </article>)}
         </>}
         {tab === 1 && <Library library={library} picker={picker} folder={folder} changeFolder={changeFolder}
-          query={query} search={set} busy={busy} reload={reload} local={local} play={play}
+          query={query} search={set} busy={busy} reload={reload} play={play}
           createPlaylist={selection => open('新建歌单', undefined, selection)}
           plan={selection => open('新建计划', undefined, selection)}/>}
         {tab === 2 && <>
-          <div className="spread"><small>NAS 歌单由管理员共享，本机歌单仅保存在此浏览器。</small>
+          <div className="spread"><small>NAS 歌单由管理员共享。</small>
             <button className="primary" disabled={busy} onClick={() => open('新建歌单')}><Plus weight="bold"/>新建歌单</button>
           </div>
           {!playlists.length && <div className="empty"><Playlist/><h3>还没有歌单</h3><small>从 NAS 曲库选择文件夹或逐首添加。</small></div>}
           {playlists.map(list => <article key={list.key} className="spread"><Playlist/>
             <div className="details">{list.name}<small>{list.source} · {list.reason || list.ids.length+' 首'}
               {!!list.sources?.length && (list.ids.length >= MAX_PLAYLIST_ITEMS ? ' · 同步已满' : ' · 自动同步')}</small></div>
-            {list.onNas && <>
-              <button title="编辑歌单" aria-label={'编辑歌单 '+list.name} disabled={busy} onClick={() => open('编辑歌单',list)}><PencilSimple/></button>
-              <button title="删除歌单" aria-label={'删除歌单 '+list.name} disabled={busy} onClick={() => open('删除歌单',list)}><Trash/></button>
-              <button title="本机播放" aria-label={'本机播放歌单 '+list.name} disabled={busy || !!list.reason} onClick={() => local(list.ids[0],list.ids)}><Headphones/></button>
-            </>}
+            <button title="编辑歌单" aria-label={'编辑歌单 '+list.name} disabled={busy} onClick={() => open('编辑歌单',list)}><PencilSimple/></button>
+            <button title="删除歌单" aria-label={'删除歌单 '+list.name} disabled={busy} onClick={() => open('删除歌单',list)}><Trash/></button>
             <button title="NAS 播放" aria-label={'播放歌单 '+list.name} disabled={busy || !!list.reason} onClick={() => play({ids:list.ids})}><Play weight="fill"/></button>
           </article>)}
         </>}
@@ -393,7 +326,7 @@ function App() {
       </section>
     </div>
     {modal && <Modal title={modal.type} close={() => open(null)} error={error}>
-      {modal.type === '蓝牙输出' ? <Output status={status} saving={busy} save={saveOutput} sampleTrack={available.get(selected) ?? tracks[0]}/>
+      {modal.type === '播放输出' ? <OutputPanel status={status} saving={busy} save={saveOutput} sampleTrack={sampleTrack} api={api}/>
         : modal.type === '删除计划' ? <><p>删除 {pad2(modal.item.hour)}:{pad2(modal.item.minute)} 的计划？音乐文件会保留。</p>
           <footer><button onClick={() => open(null)}>取消</button><button className="primary" disabled={busy} onClick={() => act('plan',{ op:'delete', id:modal.item.id })}>确认删除</button></footer></>
         : modal.type === '删除歌单' ? <><p>删除 NAS 歌单「{modal.item.name}」？音乐文件、当前队列和已保存的播放计划都会保留。</p>

@@ -79,13 +79,18 @@ function nextIndex({ ids, mode, index }, action) {
 }
 
 export class Engine {
-  constructor(path, audio = bluetooth) {
+  constructor(path, audio = bluetooth, dlna = null) {
     this.path = path;
     this.audio = audio;
+    // Tests inject the DLNA protocol module; production loads ./dlna.mjs on demand.
+    this.dlna = dlna;
     this.files = new Map();
     this.folderIndex = new Map();
     this.libraryVersion = Date.now();
     this.playback = { state: 'idle' };
+    // A renderer-side pause keeps the DLNA session polling; this handle lets a
+    // later NAS resume play that same session instead of re-casting the track.
+    this.dlnaSession = null;
     this.data = existsSync(path) ? JSON.parse(readFileSync(path, 'utf8')) :
       { version: 1, speaker: null, volume: 20, schedules: [], fired: {}, events: [] };
     // Version 1 installs before 0.2.4 had no NAS playlists.
@@ -93,6 +98,14 @@ export class Engine {
     if (this.data.version !== 1 || !Array.isArray(this.data.schedules) || !Array.isArray(this.data.playlists)) {
       throw new Error('无法识别听屿配置，未改写。');
     }
+  }
+
+  async dlnaOutput() {
+    return this.dlna ??= await import('./dlna.mjs');
+  }
+
+  get outputType() {
+    return this.data.speaker?.type === 'dlna' ? 'dlna' : 'bluetooth';
   }
 
   save(update) {
@@ -151,12 +164,34 @@ export class Engine {
     return matches;
   }
 
+  // A refresh can revoke the track a DLNA renderer is streaming right now.
+  // End the session at once: the renderer would otherwise keep fetching the
+  // old snapshot and even advance to another revoked id. Unrelated refreshes
+  // leave a still-authorized current track alone.
+  revokeDlna() {
+    const p = this.playback;
+    if (p.outputType !== 'dlna') return;
+    // A renderer-side pause still holds a live session: revoking its media must
+    // end that session too. A NAS pause already released everything.
+    const active = p.state === 'connecting' || p.state === 'playing' ||
+      (p.state === 'paused' && this.dlnaSession);
+    if (!active) return;
+    const id = p.ids?.[p.index];
+    if (id !== undefined && this.files.has(id)) return;
+    this.current?.abort();
+    this.dlnaSession = null;
+    const message = '当前曲目已移出曲库，已停止 DLNA 播放。';
+    this.playback = { state: 'error', message, outputType: 'dlna' };
+    this.log(message);
+  }
+
   updateCatalog({ files, folders }) {
     if (files.size !== this.files.size || [...files.values()].some(t => {
       const old = this.files.get(t.id);
       return !old || old.rootId !== t.rootId || old.folder !== t.folder;
     })) this.libraryVersion++;
     this.files = files;
+    this.revokeDlna();
     const options = folderOptions({ folders, tracks:files.values() });
     this.folderIndex = new Map(options.map(option => [option.key, option]));
 
@@ -219,17 +254,121 @@ export class Engine {
     return (p.offset || 0) + (p.state === 'playing' ? Math.max(0, now - p.began) * p.speed / 1000 : 0);
   }
 
+  // Explicit NAS operations (stop, seek while paused, handoff) must release the
+  // renderer session, unlike a pause requested on the device itself.
+  releaseSession() {
+    const session = this.dlnaSession;
+    this.dlnaSession = null;
+    if (session && this.current === session.controller) session.controller.abort();
+  }
+
   stop() {
+    this.dlnaSession = null;
     this.current?.abort();
     this.current = undefined;
     this.playback = { state: 'idle' };
   }
 
-  pause() {
-    if (!['connecting', 'playing'].includes(this.playback.state)) return;
+  // A handoff to another output must release the renderer session. An ordinary
+  // NAS pause keeps a DLNA session when the device supports AVTransport Pause,
+  // so the device and the NAS stay in sync and can resume either way.
+  pause(handoff = false) {
+    const p = this.playback;
+    if (p.state === 'paused') {
+      if (handoff) {
+        this.releaseSession();
+        return;
+      }
+      const session = this.dlnaSession && this.dlnaSession.controller === this.current
+        ? this.dlnaSession : null;
+      // A new NAS pause during a pending resume cancels that attempt. The
+      // renderer is told to stay paused so a later confirmation cannot start
+      // sound, and a late ignore result must not re-cast the track.
+      if (session?.resuming) {
+        session.resumeAttempt = null;
+        session.controls?.pause?.()?.catch?.(error => {
+          if (this.dlnaSession !== session || this.current !== session.controller) return;
+          this.log('暂停失败 · ' + (error?.message || '设备未响应'));
+        });
+      }
+      return;
+    }
+    if (!['connecting', 'playing'].includes(p.state)) return;
     const offset = this.position();
+    const session = this.dlnaSession && this.dlnaSession.controller === this.current
+      ? this.dlnaSession : null;
+    // Mutate in place: a retained session keeps reporting into this object.
+    Object.assign(p, { state: 'paused', offset });
+    if (handoff) {
+      if (session) this.releaseSession();
+      else this.current?.abort();
+      return;
+    }
+    if (session && typeof session.controls?.pause === 'function') {
+      this.dlnaSession = session;
+      session.controls.pause().catch(error => {
+        // A controller can live across tracks, so the session must still be the
+        // current one before a late pause failure releases anything.
+        if (this.dlnaSession !== session || this.current !== session.controller ||
+            session.controller.signal.aborted) return;
+        this.releaseSession();
+        Object.assign(this.playback, { state: 'paused' });
+        this.log('暂停失败 · ' + (error?.message || '设备未响应'));
+      });
+      return;
+    }
+    this.dlnaSession = null;
+    // Bluetooth and DLNA sessions without AVTransport Pause abort here.
     this.current?.abort();
-    this.playback = { ...this.playback, state: 'paused', offset };
+  }
+
+  // Resume a renderer-paused session in place. Playback is only reported after
+  // the renderer answers with PLAYING, and a stale session is never addressed.
+  resumePaused() {
+    const session = this.dlnaSession;
+    if (!session || this.current !== session.controller || session.controller.signal.aborted ||
+        typeof session.controls?.resume !== 'function') return false;
+    // Repeated taps share one attempt: the renderer must not receive a second
+    // Play while the first is still waiting for its confirmation.
+    if (session.resuming) return true;
+    const controller = session.controller;
+    const attempt = {};
+    const task = session.controls.resume();
+    session.resuming = task;
+    session.resumeAttempt = attempt;
+    const clear = () => { if (session.resuming === task) session.resuming = null; };
+    task.then(clear, clear);
+    task.catch(error => {
+      // A newer pause cancels this attempt. Auto-advance also reuses the
+      // controller for the next track: only act while this session is still
+      // the one the engine is driving and this attempt is still current.
+      if (session.resumeAttempt !== attempt) return;
+      if (this.dlnaSession !== session || this.current !== controller || controller.signal.aborted) return;
+      this.releaseSession();
+      const p = this.playback;
+      // A renderer that accepted Play but stayed on the same paused track
+      // reports where it really stopped; prefer that over the local estimate.
+      const position = Number.isFinite(error?.position) ? error.position : (p.offset || 0);
+      Object.assign(p, { state: 'paused', offset: position });
+      // The saved output was changed while resume was unconfirmed. Keep the
+      // queue paused for the user instead of casting to a different device.
+      const saved = this.data.speaker;
+      if (saved?.type !== 'dlna' || saved.id !== session.output?.id) {
+        this.log('播放输出已更改，已保留暂停队列，请重新选择输出后继续');
+        return;
+      }
+      this.log('恢复播放失败 · ' + (error?.message || '设备未响应'));
+      // The device may have dropped the URI after stopping; re-cast once at the
+      // recorded position and let Seek place it when needed. start() validates
+      // synchronously, so contain both the throw and any rejected promise.
+      try {
+        const cast = this.start(p.ids, null, false, { index: p.index, position,
+          speed: this.outputType === 'dlna' ? 1 : p.speed, mode: p.mode, deadline: p.deadline,
+          recover: true });
+        cast?.catch?.(() => {});
+      } catch {}
+    });
+    return true;
   }
 
   control(action, value) {
@@ -242,14 +381,21 @@ export class Engine {
     if (!p.ids?.length || p.sample) throw new Error('NAS 还没有播放队列。');
     if (action === 'pause') {
       if (value && value !== p.ids[p.index]) throw new Error('后台曲目已切换，请重试。');
-      return this.pause();
+      // A track id marks the "转到本机接着听" handoff, which must release the
+      // DLNA session; an ordinary pause keeps it when the device can pause.
+      return this.pause(Boolean(value));
     }
     if (action === 'mode') {
       if (!modes.includes(value)) throw new Error('播放模式无效。');
       p.mode = value;
       return;
     }
+    // Cast renderers only play at their native rate. A queue inherited from
+    // another output keeps running, but always at 1x.
+    const dlna = this.outputType === 'dlna';
+    if (action === 'speed' && dlna) throw new Error('DLNA 输出不支持倍速。');
     let { index, speed } = p;
+    if (dlna) speed = 1;
     let position = this.position();
     if (action === 'prev' || action === 'next' || action === 'pick') {
       index = action === 'pick' ? p.ids.indexOf(value) : nextIndex(p, action);
@@ -257,7 +403,13 @@ export class Engine {
       position = 0;
     } else if (action === 'seek') {
       if (!Number.isFinite(value) || value < 0 || value > 604800) throw new Error('播放进度无效。');
-      if (p.state === 'paused') { p.offset = value; return; }
+      if (p.state === 'paused') {
+        // Seeking while paused is an explicit NAS operation: drop the renderer
+        // session, then resume by re-casting at the new position.
+        this.releaseSession();
+        p.offset = value;
+        return;
+      }
       position = value;
     } else if (action === 'speed') {
       if (!speeds.includes(value)) throw new Error('倍速无效。');
@@ -268,16 +420,20 @@ export class Engine {
       this.stop();
       throw new Error('本次播放时长已到，请重新选择曲目。');
     }
+    if (action === 'resume' && this.resumePaused()) return;
     void this.start(p.ids, null, false, { index, speed, position, mode: p.mode, deadline: p.deadline });
   }
 
   start(ids, minutes = null, sample = false, options = {}) {
     const { speaker, volume } = this.data;
     const { index = 0, position = 0, speed = 1, mode = minutes ? 'repeat-all' : 'normal' } = options;
-    if (!speaker) throw new Error('请先在蓝牙输出中选择音箱。');
+    if (!speaker) throw new Error('请先选择蓝牙或 DLNA 输出设备。');
+    const outputType = speaker.type === 'dlna' ? 'dlna' : 'bluetooth';
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || new Set(ids).size !== ids.length ||
         !Number.isInteger(index) || !ids[index] || !speeds.includes(speed) || !modes.includes(mode) ||
         !Number.isFinite(position) || position < 0 || position > 604800) throw new Error('请检查队列、进度和倍速。');
+    if (outputType === 'dlna' && speed !== 1) throw new Error('DLNA 输出仅支持原速播放。');
+    if (outputType === 'dlna' && sample) throw new Error('DLNA 输出不支持试听。');
     const tracks = ids.map(id => this.files.get(id));
     if (tracks.some(t => !t)) throw new Error('曲目已失效，请刷新曲库后重新选择。');
     this.stop();
@@ -285,11 +441,18 @@ export class Engine {
     const { signal } = controller;
     const p = this.playback = { ids: [...ids], index, offset: position, speed, mode, sample,
       deadline: options.deadline || (minutes ? Date.now() + minutes * 60000 : null),
-      state: 'connecting', title: tracks[index].title, speaker: speaker.name };
+      state: 'connecting', title: tracks[index].title, speaker: speaker.name, outputType };
     const perform = async () => {
       let timer;
       try {
-        await this.audio.connect(speaker.address, signal);
+        let dlna, renderer;
+        if (outputType === 'dlna') {
+          dlna = await this.dlnaOutput();
+          signal.throwIfAborted();
+          renderer = await dlna.connect(speaker.id, signal);
+        } else {
+          await this.audio.connect(speaker.address, signal);
+        }
         signal.throwIfAborted();
         if (p.deadline) {
           if (p.deadline <= Date.now()) return this.stop();
@@ -300,15 +463,62 @@ export class Engine {
             }
           }, p.deadline - Date.now());
         }
-        this.log((sample ? '试听 · ' : '开始播放 · ') + p.title);
+        // Log the start only once the first track is confirmed, so an offline or
+        // rejected renderer is never recorded as already playing.
+        let announced = false;
+        const announce = track => {
+          if (announced) return;
+          announced = true;
+          this.log((sample ? '试听 · ' : '开始播放 · ') + track.title);
+        };
         while (!signal.aborted) {
-          const track = tracks[p.index];
-          Object.assign(p, { state: 'playing', title: track.title, began: Date.now() });
-          await this.audio.play(track, speaker.address, sample ? Math.min(15, volume) : volume,
-            signal, sample ? 5 : null, p.offset, p.speed);
+          // DLNA streams straight from the NAS, so each track is resolved from
+          // the latest authorized catalog. A revoked queued track is never sent
+          // to the renderer; stop with a clear error instead.
+          const track = outputType === 'dlna' ? this.files.get(p.ids[p.index]) : tracks[p.index];
+          if (!track) throw new Error('曲目已移出曲库，已停止 DLNA 播放。');
+          if (outputType === 'dlna') {
+            // Only report "playing" once the renderer confirms the stream started.
+            Object.assign(p, { state: 'connecting', title: track.title, began: undefined });
+            const controls = {};
+            // Pin the device identity: a later saved-output change must never
+            // redirect a recovery cast to a different speaker.
+            const session = { controller, controls,
+              output: { id: speaker.id, address: speaker.address } };
+            this.dlnaSession = session;
+            try {
+              await dlna.play(track, renderer, volume, signal, null, p.offset, 1, (state, seconds) => {
+                // A stale session from the previous track shares the controller;
+                // never let its late reports touch the current playback.
+                if (signal.aborted || this.current !== controller || this.dlnaSession !== session) return;
+                // An older callback passes no state, which still means playing.
+                if (state === undefined || state === 'playing') {
+                  // Repeated PLAYING confirmations must not reset the position or
+                  // log another start.
+                  if (p.state === 'playing') return;
+                  Object.assign(p, { state: 'playing', title: track.title, began: Date.now() });
+                  announce(track);
+                } else if (state === 'paused') {
+                  // Freeze at the renderer's reported progress when it has one;
+                  // otherwise use the local estimate. Paused time does not count,
+                  // and the session keeps polling.
+                  if (Number.isFinite(seconds)) p.offset = seconds;
+                  else if (p.state === 'playing') p.offset = this.position();
+                  Object.assign(p, { state: 'paused' });
+                }
+              }, controls);
+            } finally {
+              if (this.dlnaSession === session) this.dlnaSession = null;
+            }
+          } else {
+            Object.assign(p, { state: 'playing', title: track.title, began: Date.now() });
+            announce(track);
+            await this.audio.play(track, speaker.address, sample ? Math.min(15, volume) : volume,
+              signal, sample ? 5 : null, p.offset, p.speed);
+          }
           if (signal.aborted) return;
           if (sample || (p.mode === 'normal' && p.index === tracks.length - 1)) break;
-          if (p.mode !== 'normal' && !p.offset && Date.now() - p.began < 250) throw new Error('音频过短，已停止循环。');
+          if (p.mode !== 'normal' && !p.offset && p.began && Date.now() - p.began < 250) throw new Error('音频过短，已停止循环。');
           p.index = p.mode === 'repeat-one' ? p.index : nextIndex(p, 'next');
           p.offset = 0;
         }
@@ -317,10 +527,25 @@ export class Engine {
           this.log(sample ? '试听结束' : '播放完毕');
         }
       } catch (error) {
-        if (!signal.aborted) {
-          this.playback = { state: 'error', message: error.message };
-          this.log(error.message);
+        if (signal.aborted) return;
+        // Another source took over the renderer. Keep the queue paused, do not
+        // touch their playback and let the user re-cast explicitly.
+        if (error?.takeover) {
+          const offset = Number.isFinite(error.position) ? error.position : p.offset;
+          Object.assign(p, { state: 'paused', offset });
+          this.log('设备已切换到其他播放内容，已暂停投放');
+          return;
         }
+        const failed = { state: 'error', message: error.message, outputType };
+        // A failed recovery re-cast keeps the original queue and progress so
+        // the user can inspect or retry it instead of losing the session.
+        if (options.recover) {
+          Object.assign(failed, { ids: [...p.ids], index: p.index, offset: p.offset,
+            speed: p.speed, mode: p.mode, sample: false, deadline: p.deadline,
+            title: p.title, speaker: p.speaker });
+        }
+        this.playback = failed;
+        this.log(error.message);
       } finally { clearTimeout(timer); }
     };
     return perform();
@@ -362,7 +587,8 @@ export class Engine {
       } else if (s.action === 'play-current') {
         const p = this.playback;
         if (!p.ids || p.sample) throw new Error('没有可继续的 NAS 队列。');
-        void this.start(p.ids, s.durationMinutes, false, {index:p.index, position:this.position(), speed:p.speed, mode:p.mode});
+        void this.start(p.ids, s.durationMinutes, false, {index:p.index, position:this.position(),
+          speed:this.outputType === 'dlna' ? 1 : p.speed, mode:p.mode});
       } else if (isPlayAction(s.action)) {
         void this.start(s.ids, s.durationMinutes);
       }

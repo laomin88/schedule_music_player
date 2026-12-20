@@ -10,16 +10,22 @@ import { Engine, scan } from './engine.mjs';
 const prefix = '/app/tingyu';
 const types = { js: 'text/javascript', png: 'image/png', css: 'text/css', html: 'text/html' };
 
-export async function application({ home, data, roots = [], directories, audio }) {
-  const engine = new Engine(join(data, 'state.json'), audio);
+export async function application({ home, data, roots = [], directories, audio, dlna }) {
+  const engine = new Engine(join(data, 'state.json'), audio, dlna);
   let warnings, folders, live, scanning, probing;
   let outputs = { speakers: [], issues: [], controllers: [] };
-  let discovery, radio;
+  let discovery, radio, dlnaSearch, dlnaDiscovery;
   async function bluetooth(task) {
     if (radio) throw new Error('NAS 正在搜索或连接设备，请稍后重试。');
     radio = new AbortController();
     try { return await task(radio.signal); }
     finally { radio = null; }
+  }
+  async function searchDlna(task) {
+    if (dlnaSearch) throw new Error('NAS 正在搜索 DLNA 设备，请稍后重试。');
+    dlnaSearch = new AbortController();
+    try { return await task(dlnaSearch.signal); }
+    finally { dlnaSearch = null; }
   }
   async function scanLibrary() {
     const access = directories ? await directories() : {roots, live:false};
@@ -66,12 +72,45 @@ export async function application({ home, data, roots = [], directories, audio }
         }
         return outputs;
       });
+      case '/dlna/discover': return searchDlna(async signal => {
+        const output = await engine.dlnaOutput();
+        dlnaDiscovery = null;
+        const found = await output.discover(signal);
+        if (!Array.isArray(found)) throw new Error('DLNA 设备列表无效。');
+        // Only expose the fields the picker and output selection rely on.
+        const devices = found.flatMap(device => device && typeof device.id === 'string' && device.id &&
+          typeof device.address === 'string' && device.address ? [{
+            id: device.id,
+            name: typeof device.name === 'string' && device.name ? device.name.slice(0, 100) : 'DLNA 设备',
+            address: device.address,
+          }] : []);
+        dlnaDiscovery = { user, devices, until: Date.now() + 120000 };
+        return devices;
+      });
       case '/refresh':
         await refresh();
         return library();
       case '/output': {
+        if (!Number.isInteger(body.volume) || body.volume < 1 || body.volume > 100) {
+          throw new Error('请检查输出设备和音量。');
+        }
+        if (body.type === 'dlna') {
+          // Prefer this administrator's still-fresh search result so a renderer
+          // whose IP or name changed is saved again. Without one, a saved DLNA
+          // selection of the same id may still change volume. The address never
+          // comes from the client.
+          const fresh = dlnaDiscovery?.user === user && Date.now() < dlnaDiscovery.until
+            ? dlnaDiscovery.devices.find(d => d.id === body.id) : null;
+          const saved = engine.data.speaker;
+          const device = fresh ?? (saved?.type === 'dlna' && saved.id === body.id ? saved : null);
+          if (!device) throw new Error('请重新搜索并选择 DLNA 设备。');
+          engine.save({ speaker: { type: 'dlna', id: device.id, name: device.name, address: device.address },
+            volume: body.volume });
+          break;
+        }
+        if (body.type !== undefined) throw new Error('未知的输出方式。');
         const speaker = outputs.speakers.find(s => s.address === body.address);
-        if (!speaker || !Number.isInteger(body.volume) || body.volume < 1 || body.volume > 100) throw new Error('请检查已配对的音箱和音量。');
+        if (!speaker) throw new Error('请检查已配对的音箱和音量。');
         engine.save({ speaker: { address: speaker.address, name: speaker.name }, volume: body.volume });
         break;
       }
@@ -80,8 +119,11 @@ export async function application({ home, data, roots = [], directories, audio }
         engine.editPlaylist(body);
         return library();
       case '/play':
+        // DLNA renderers have no rate control, so a queue handed over from the
+        // local player always starts at 1x there.
         void engine.start(body.ids ?? [body.id], null, false,
-          {index:body.index, mode:body.mode, position:body.position, speed:body.speed});
+          {index:body.index, mode:body.mode, position:body.position,
+            speed: engine.outputType === 'dlna' ? 1 : body.speed});
         break;
       case '/control': engine.control(body.action, body.value); break;
       case '/sample': void engine.start([body.id], null, true); break;
@@ -160,6 +202,7 @@ export async function application({ home, data, roots = [], directories, audio }
     clearInterval(interval);
     clearInterval(sync);
     radio?.abort();
+    dlnaSearch?.abort();
     engine.stop();
     server.close();
     server.closeAllConnections();
