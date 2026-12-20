@@ -98,6 +98,9 @@ export class Engine {
     if (this.data.version !== 1 || !Array.isArray(this.data.schedules) || !Array.isArray(this.data.playlists)) {
       throw new Error('无法识别听屿配置，未改写。');
     }
+    // Version 1 installs before 0.2.18 had no per-plan resume points.
+    if (!this.data.scheduleProgress || typeof this.data.scheduleProgress !== 'object' ||
+        Array.isArray(this.data.scheduleProgress)) this.data.scheduleProgress = {};
   }
 
   async dlnaOutput() {
@@ -138,7 +141,11 @@ export class Engine {
     if (input.op === 'delete') {
       const remaining = { ...fired };
       delete remaining[old.id];
-      this.save({ schedules: schedules.filter(s => s !== old), fired: remaining });
+      const scheduleProgress = { ...this.data.scheduleProgress };
+      delete scheduleProgress[old.id];
+      this.save({ schedules: schedules.filter(s => s !== old), fired: remaining, scheduleProgress });
+      // The queue keeps playing, but it no longer reports into a deleted plan.
+      this.detachProgress(old.id);
       return;
     }
     let updated;
@@ -149,7 +156,14 @@ export class Engine {
       if (!old && schedules.length >= 100) throw new Error('最多设置 100 个计划。');
       updated = plan(input, this.files, old, now);
     } else throw new Error('未知操作。');
-    this.save({ schedules: old ? schedules.map(s => s === old ? updated : s) : [...schedules, updated] });
+    const scheduleProgress = this.prunedProgress(updated);
+    this.save({ schedules: old ? schedules.map(s => s === old ? updated : s) : [...schedules, updated],
+      scheduleProgress });
+    // Editing away from the snapshot a running session reports into must drop
+    // that ownership at once without interrupting the queue. Otherwise a later
+    // edit back to the same selection would let the old run write its point
+    // again after the point had already been cleared.
+    this.detachProgress(updated.id, updated);
   }
 
   // Match only the latest authorized scan. A missing folder never means "all tracks".
@@ -254,6 +268,99 @@ export class Engine {
     return (p.offset || 0) + (p.state === 'playing' ? Math.max(0, now - p.began) * p.speed / 1000 : 0);
   }
 
+  // Only a repeating play plan keeps a resume point. A single run keeps the
+  // older behaviour instead: it starts from the head and never saves a point.
+  canResume(schedule) {
+    return Boolean(schedule?.ids?.length) && isPlayAction(schedule.action) && schedule.repeat !== 'once';
+  }
+
+  // Detach a running queue that reports into an edited plan, unless the edited
+  // plan still resumes exactly the snapshot that run plays. A deleted plan is
+  // passed no schedule and always detaches. The edited plan decides this, never
+  // a point on disk: the first seconds of a run have no snapshot yet and still
+  // own every later one.
+  detachProgress(id, schedule = null) {
+    const owner = this.playback?.progress;
+    if (!owner || owner.id !== id) return;
+    if (!(schedule && this.canResume(schedule) &&
+        this.progressKey(schedule.ids) === owner.key)) this.playback.progress = null;
+  }
+
+  // A play plan with a fixed track snapshot owns its own resume point. The
+  // signature covers track ids and their order, so editing the selection (or
+  // reordering it) invalidates a point saved for the older snapshot.
+  progressKey(ids) {
+    return createHash('sha256').update(ids.join('\n')).digest('hex').slice(0, 32);
+  }
+
+  // Where the plan's current snapshot should continue; a stale or damaged
+  // point is dropped instead of playing the wrong track.
+  progressFor(schedule) {
+    const entry = this.data.scheduleProgress[schedule.id];
+    if (!this.canResume(schedule)) {
+      if (entry) this.dropProgress(schedule.id);
+      return null;
+    }
+    if (!entry) return null;
+    const key = this.progressKey(schedule.ids);
+    if (entry.key === key && Number.isInteger(entry.index) &&
+        entry.index >= 0 && entry.index < schedule.ids.length &&
+        Number.isFinite(entry.position) && entry.position >= 0 && entry.position <= 604800) {
+      return { index: entry.index, position: entry.position };
+    }
+    this.dropProgress(schedule.id);
+    return null;
+  }
+
+  dropProgress(id) {
+    if (!this.data.scheduleProgress[id]) return;
+    const scheduleProgress = { ...this.data.scheduleProgress };
+    delete scheduleProgress[id];
+    try { this.save({ scheduleProgress }); } catch (error) { console.error(error); }
+  }
+
+  // Persist where a plan-owned run is so its next occurrence continues there.
+  // Only the run this engine is currently driving may report, which keeps a
+  // stale session from overwriting a newer point. Paused and connecting time
+  // never count as played.
+  saveProgress(playback = this.playback) {
+    const owner = playback?.progress;
+    if (!owner || playback !== this.playback) return;
+    const schedule = this.data.schedules.find(s => s.id === owner.id);
+    if (!this.canResume(schedule) || this.progressKey(schedule.ids) !== owner.key ||
+        !Number.isInteger(playback.index) || playback.index < 0 || playback.index >= schedule.ids.length) {
+      playback.progress = null;
+      return;
+    }
+    const position = Math.round(Math.min(604800, Math.max(0, this.position())) * 10) / 10;
+    const previous = this.data.scheduleProgress[owner.id];
+    if (previous && previous.key === owner.key && previous.index === playback.index &&
+        Math.abs(previous.position - position) < 1) return;
+    this.progressSavedAt = Date.now();
+    try {
+      this.save({ scheduleProgress: { ...this.data.scheduleProgress,
+        [owner.id]: { key: owner.key, index: playback.index, position } } });
+    } catch (error) { console.error(error); }
+  }
+
+  clearProgress(playback = this.playback) {
+    const owner = playback?.progress;
+    if (!owner) return;
+    playback.progress = null;
+    this.dropProgress(owner.id);
+  }
+
+  // Editing a plan keeps its resume point only while the played selection and
+  // order stay identical; any other edit leaves nothing stale behind.
+  prunedProgress(schedule) {
+    const scheduleProgress = { ...this.data.scheduleProgress };
+    const entry = scheduleProgress[schedule.id];
+    // A plan changed to a single run or to a non-play action loses its point.
+    if (entry && !(this.canResume(schedule) &&
+        entry.key === this.progressKey(schedule.ids))) delete scheduleProgress[schedule.id];
+    return scheduleProgress;
+  }
+
   // Explicit NAS operations (stop, seek while paused, handoff) must release the
   // renderer session, unlike a pause requested on the device itself.
   releaseSession() {
@@ -262,7 +369,11 @@ export class Engine {
     if (session && this.current === session.controller) session.controller.abort();
   }
 
-  stop() {
+  // A naturally finished queue is not a resume point: the next occurrence
+  // starts the selection over. Every other stop keeps where it ended.
+  stop({ completed = false } = {}) {
+    if (completed) this.clearProgress();
+    else this.saveProgress();
     this.dlnaSession = null;
     this.current?.abort();
     this.current = undefined;
@@ -305,6 +416,7 @@ export class Engine {
       ? this.dlnaSession : null;
     // Mutate in place: a retained session keeps reporting into this object.
     Object.assign(p, { state: 'paused', offset });
+    this.saveProgress();
     if (handoff) {
       if (session) this.releaseSession();
       else this.current?.abort();
@@ -377,7 +489,7 @@ export class Engine {
       try {
         const cast = this.start(p.ids, null, false, { index: p.index, position,
           speed: this.outputType === 'dlna' ? 1 : p.speed, mode: p.mode, deadline: p.deadline,
-          recover: true });
+          progress: p.progress, recover: true });
         cast?.catch?.(() => {});
       } catch {}
     });
@@ -418,9 +530,11 @@ export class Engine {
       if (!Number.isFinite(value) || value < 0 || value > 604800) throw new Error('播放进度无效。');
       if (p.state === 'paused') {
         // Seeking while paused is an explicit NAS operation: drop the renderer
-        // session, then resume by re-casting at the new position.
+        // session, then resume by re-casting at the new position. A paused run
+        // persists the new spot right away, so a crash before resume keeps it.
         this.releaseSession();
         p.offset = value;
+        this.saveProgress();
         return;
       }
       position = value;
@@ -434,13 +548,21 @@ export class Engine {
       throw new Error('本次播放时长已到，请重新选择曲目。');
     }
     if (action === 'resume' && this.resumePaused()) return;
-    void this.start(p.ids, null, false, { index, speed, position, mode: p.mode, deadline: p.deadline });
+    // Track changes, seeks, rate changes and resumes stay inside the plan's own
+    // run: the resume point keeps belonging to the same plan.
+    void this.start(p.ids, null, false, { index, speed, position, mode: p.mode, deadline: p.deadline,
+      progress: p.progress ? { ...p.progress } : null });
   }
 
   start(ids, minutes = null, sample = false, options = {}) {
     // Preview a connected Bluetooth speaker without changing scheduled output.
     const { speaker, volume } = sample && options.preview ? options.preview : this.data;
-    const { index = 0, position = 0, speed = 1, mode = minutes ? 'repeat-all' : 'normal' } = options;
+    const { index = 0, position = 0, speed = 1, mode = minutes ? 'repeat-all' : 'normal',
+      progress = null } = options;
+    // Only an internal caller can hand a run its plan ownership; requests never
+    // choose which resume point a run reports into.
+    const owner = progress && typeof progress.id === 'string' && typeof progress.key === 'string'
+      ? { id: progress.id, key: progress.key } : null;
     if (!speaker) throw new Error('请先选择蓝牙或 DLNA 输出设备。');
     const outputType = speaker.type === 'dlna' ? 'dlna' : 'bluetooth';
     if (!Array.isArray(ids) || ids.length < 1 || ids.length > 500 || new Set(ids).size !== ids.length ||
@@ -455,7 +577,10 @@ export class Engine {
     const { signal } = controller;
     const p = this.playback = { ids: [...ids], index, offset: position, speed, mode, sample,
       deadline: options.deadline || (minutes ? Date.now() + minutes * 60000 : null),
-      state: 'connecting', title: tracks[index].title, speaker: speaker.name, outputType };
+      state: 'connecting', title: tracks[index].title, speaker: speaker.name, outputType, progress: owner };
+    // The periodic snapshot interval starts with this run, so a fresh start
+    // never writes the state file right away.
+    if (owner) this.progressSavedAt = Date.now();
     const perform = async () => {
       let timer;
       try {
@@ -523,6 +648,7 @@ export class Engine {
                   if (Number.isFinite(seconds)) p.offset = seconds;
                   else if (p.state === 'playing') p.offset = this.position();
                   Object.assign(p, { state: 'paused' });
+                  this.saveProgress(p);
                 }
               }, controls);
             } finally {
@@ -540,9 +666,11 @@ export class Engine {
           if (p.mode !== 'normal' && !p.offset && p.began && Date.now() - p.began < 250) throw new Error('音频过短，已停止循环。');
           p.index = p.mode === 'repeat-one' ? p.index : nextIndex(p, 'next');
           p.offset = 0;
+          p.began = Date.now();
+          this.saveProgress(p);
         }
         if (!signal.aborted) {
-          this.stop();
+          this.stop({ completed: true });
           this.log(sample ? '试听结束' : '播放完毕');
         }
       } catch (error) {
@@ -552,6 +680,7 @@ export class Engine {
         if (error?.takeover) {
           const offset = Number.isFinite(error.position) ? error.position : p.offset;
           Object.assign(p, { state: 'paused', offset });
+          this.saveProgress(p);
           this.log('设备已切换到其他播放内容，已暂停投放');
           return;
         }
@@ -559,9 +688,11 @@ export class Engine {
         // A failed recovery re-cast keeps the original queue and progress so
         // the user can inspect or retry it instead of losing the session.
         if (options.recover) {
+          // Keep the plan ownership too, so a successful retry keeps recording
+          // into it. Nothing was written here, so the saved point is untouched.
           Object.assign(failed, { ids: [...p.ids], index: p.index, offset: p.offset,
             speed: p.speed, mode: p.mode, sample: false, deadline: p.deadline,
-            title: p.title, speaker: p.speaker });
+            title: p.title, speaker: p.speaker, progress: p.progress ?? null });
         }
         this.playback = failed;
         this.log(error.message);
@@ -581,6 +712,10 @@ export class Engine {
       this.stop();
       this.log('睡眠定时结束');
     }
+    // A low-frequency snapshot keeps a plan's resume point after an unexpected
+    // restart without writing the state file on every poll.
+    if (this.playback.progress && this.playback.state === 'playing' &&
+        now - (this.progressSavedAt || 0) >= 20000) this.saveProgress();
     const { schedules, fired } = this.data;
     const { due, missed } = collectDue(schedules, fired, now);
     if (!due.length && !missed.length) return;
@@ -609,7 +744,15 @@ export class Engine {
         void this.start(p.ids, s.durationMinutes, false, {index:p.index, position:this.position(),
           speed:this.outputType === 'dlna' ? 1 : p.speed, mode:p.mode});
       } else if (isPlayAction(s.action)) {
-        void this.start(s.ids, s.durationMinutes);
+        // Re-triggering the same plan while its own run is still going must read
+        // the live position first. The low-frequency snapshot can be a few
+        // seconds behind, and reading it before start() stops the old run would
+        // push the fresh run backwards.
+        if (this.playback.progress?.id === s.id) this.saveProgress();
+        // Resume the plan's own snapshot where it stopped last time; the run's
+        // duration and play mode are still recalculated from the plan.
+        const owner = this.canResume(s) ? { id: s.id, key: this.progressKey(s.ids) } : null;
+        void this.start(s.ids, s.durationMinutes, false, { ...this.progressFor(s), progress: owner });
       }
     } catch (e) { this.log('计划未执行 · ' + e.message); }
   }
