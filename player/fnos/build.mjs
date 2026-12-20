@@ -47,6 +47,11 @@ for (const file of ['disc.png', 'bg.png']) {
 }
 const version = /^version=(.+)$/m.exec(readFileSync(resolve(stage, 'manifest'), 'utf8'))[1];
 if (!process.argv.includes('--preview')) {
+  // Only the NAS uses this Linux decoder. Keep it outside the web root.
+  const bin = resolve(app, 'bin');
+  execFileSync('bash', [resolve(dir, 'build-alsa.sh'), resolve(out, 'alsa'), bin], { stdio: 'inherit' });
+  execFileSync('ffmpeg', ['-loglevel', 'error', '-f', 'lavfi', '-i', 'anullsrc=r=44100:cl=stereo',
+    '-t', '0.1', '-c:a', 'pcm_s16le', resolve(bin, 'silence.wav')]);
   execFileSync(process.env.FNPACK || 'fnpack', ['build', '--nosign'], { cwd: stage, stdio: 'inherit' });
   const fpk = resolve(out, 'tingyu-' + version + '-x86.fpk');
   cpSync(resolve(stage,'tingyu.fpk'), fpk);

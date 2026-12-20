@@ -1,5 +1,5 @@
 appname=tingyu
-version=0.2.10
+version=0.2.17
 micro_app=true
 disable_authorization_path=false
 display_name=听屿

@@ -48,21 +48,22 @@ export async function application({ home, data, roots = [], directories, audio, 
         return outputs;
       case '/discover': return bluetooth(async signal => {
         discovery = null;
-        const nearby = await engine.audio.discover(signal);
-        discovery = { user, nearby, until: Date.now() + 120000 };
+        const nearby = await engine.audio.discover(signal, body.classic === true);
+        const pairable = new Set(nearby.filter(d => d.kind === 'audio' || d.kind === 'unknown').map(d => d.address));
+        discovery = { user, pairable, until: Date.now() + 120000 };
         return nearby;
       });
       case '/connect': return bluetooth(async signal => {
         const { address } = body;
         if (typeof address !== 'string') throw new Error('请选择设备。');
         if (body.pair === true) {
-          if (discovery?.user !== user || Date.now() >= discovery.until ||
-              !discovery.nearby.some(device => device.address === address)) {
+          if (discovery?.user !== user || Date.now() >= discovery.until || !discovery.pairable.has(address)) {
             throw new Error('请重新搜索并选择要配对的设备。');
           }
           await engine.audio.pair(address, signal);
-          discovery.nearby = discovery.nearby.filter(device => device.address !== address);
-        } else if (!outputs.speakers.some(device => device.address === address)) {
+          discovery.pairable.delete(address);
+        } else if (!outputs.speakers.some(device => device.address === address) &&
+            !outputs.pendingSpeakers?.some(device => device.address === address)) {
           throw new Error('请重新检测已配对的音箱。');
         }
         await engine.audio.connect(address, signal);
@@ -126,7 +127,20 @@ export async function application({ home, data, roots = [], directories, audio, 
             speed: engine.outputType === 'dlna' ? 1 : body.speed});
         break;
       case '/control': engine.control(body.action, body.value); break;
-      case '/sample': void engine.start([body.id], null, true); break;
+      case '/sample': {
+        if (body.address === undefined) {
+          void engine.start([body.id], null, true);
+          break;
+        }
+        const speaker = outputs.speakers.find(s => s.address === body.address && s.connected);
+        if (!speaker || !Number.isInteger(body.volume) || body.volume < 1 || body.volume > 100) {
+          throw new Error('请先连接蓝牙音箱并检查音量。');
+        }
+        if (engine.playback.ids?.length) throw new Error('当前有播放队列，请先结束播放再单独试听。');
+        await engine.start([body.id], null, true, { preview: { speaker, volume: body.volume } });
+        if (engine.playback.state === 'error') throw new Error(engine.playback.message);
+        break;
+      }
       case '/stop': engine.stop(); engine.log('手动停止'); break;
       default: throw new Error('未知操作。');
     }

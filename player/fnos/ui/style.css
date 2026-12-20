@@ -204,9 +204,14 @@ html[data-fnos] .sheet-content > .ty-sheet-scroll { position:static; overflow:vi
 }
 .discover { background:#f7f3ff; border-radius:16px; padding:14px; margin-bottom:14px }
 .discover strong { display:flex; align-items:center; gap:6px; color:#563099 }
+.discover .primary { flex-shrink:0 }
+.discover .classic-search { margin-top:10px; width:100%; background:white; border:1px solid #e7dcfa }
+.discover summary { margin-top:10px; cursor:pointer; color:#563099; font-size:14px }
+.discover details { max-height:35dvh; overflow-y:auto }
 .discover small { margin-top:8px; color:#66577c }
 .discover .device { border-top:1px solid #e7dcfa; margin-top:10px; padding-top:10px; font-size:14px; overflow-wrap:anywhere }
 .device small { margin:0 }
+.spread.device > span { min-width:0; overflow-wrap:anywhere }
 .device button,.connect { flex-shrink:0 }
 .connection { font-size:14px; color:#5932a1; overflow-wrap:anywhere; margin:12px 0 }
 

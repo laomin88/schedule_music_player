@@ -302,3 +302,85 @@ test('681px 中窄宽度改用单栏，输出卡片文字不换行且保留设�
   assert.ok(boxes.buttons.every(box => box.width > 24 && box.right <= boxes.controls.right + 1));
   assert.equal(new Set(boxes.buttons.map(box => Math.round(box.top))).size, 1);
 });
+
+test('经典蓝牙搜索和普通搜索各自发起，结果可见且不更改播放输出', async t => {
+  const { page, posts } = await openApp(t, { viewport: { width: 390, height: 844 } });
+  await page.route('**/app/tingyu/inspect', route => route.fulfill({ json: {
+    canSearch: true, speakers: [], issues: [], decoder: 'bundled', audioSource: true,
+  }}));
+  const queries = [];
+  await page.route('**/app/tingyu/discover', route => {
+    const query = route.request().postDataJSON();
+    queries.push(query);
+    return route.fulfill({ json: query.classic
+      ? [{ name:'测试蓝牙音箱', address:'AA:BB:CC:DD:EE:01', kind:'audio' }] : [] });
+  });
+  const click = name => page.getByRole('button', { name }).click({ timeout: 3500 });
+  await click(/NAS 后台/);
+  await click(/播放输出设置/);
+  await click('蓝牙音箱');
+  await page.getByText(/静默检测通过/).waitFor({ timeout: 3500 });
+  await click('只搜经典蓝牙音箱');
+  await page.getByRole('button', { name: '配对并连接' }).waitFor({ timeout: 3500 });
+  assert.ok(await page.getByText('测试蓝牙音箱').isVisible());
+  assert.equal(await page.locator('dialog').evaluate(el => el.scrollWidth > el.clientWidth + 1), false);
+  await click('重新搜索');
+  await page.getByText(/本次未扫到/).waitFor({ timeout: 3500 });
+  assert.deepEqual(queries, [{classic:true}, {}]);
+  assert.deepEqual(posts, []);
+});
+
+test('已配对但缺少音频服务时仍可见，手动验证前不能保存或试听', async t => {
+  const { page, posts } = await openApp(t, { viewport: { width: 390, height: 844 } });
+  const device = { name:'客厅无线音箱', address:'AA:BB:CC:DD:EE:01' };
+  const state = { canSearch:true, speakers:[], pendingSpeakers:[device], issues:[] };
+  await page.route('**/app/tingyu/inspect', r => r.fulfill({ json:state }));
+  const requests = [];
+  await page.route('**/app/tingyu/connect', r => {
+    requests.push(r.request().postDataJSON());
+    return r.fulfill({ json: { ...state, speakers:[{ ...device, connected:true }], pendingSpeakers:[] } });
+  });
+  const button = name => page.getByRole('button', { name });
+  await button(/NAS 后台/).click();
+  await button(/播放输出设置/).click();
+  await button('蓝牙音箱').click();
+  await page.getByText(/已配对，待验证音频服务/).waitFor({ timeout:3500 });
+  assert.ok(await page.getByText(device.name).isVisible());
+  assert.equal(await page.getByText('未检测到已配对的音箱').count(), 0);
+  assert.ok(await button('保存设置').isDisabled());
+  assert.ok(await button('保存并试听').isDisabled());
+  assert.equal(await button(/仅试听/).count(), 0);
+  assert.deepEqual(requests, []);
+  await button('验证并连接').click();
+  await page.getByText(/已连接 客厅无线音箱/).waitFor({ timeout:3500 });
+  assert.deepEqual(requests, [{ address:device.address, pair:false }]);
+  assert.deepEqual(posts, []);
+});
+
+test('连接超时后只在重新检测到目标音箱已就绪时清除错误，且不保存或试听', async t => {
+  const { page, posts } = await openApp(t, { viewport: { width: 390, height: 844 } });
+  const device = { name:'书房音箱', address:'AA:BB:CC:DD:EE:01' };
+  let attempts = 0;
+  await page.route('**/app/tingyu/inspect', r => r.fulfill({ json: {
+    canSearch:true, audioSource:true, issues:[], speakers:[
+      { ...device, connected:attempts === 2 },
+      { name:'客厅音箱', address:'AA:BB:CC:DD:EE:02', connected:true },
+    ],
+  }}));
+  await page.route('**/app/tingyu/connect', r => {
+    attempts++;
+    return r.fulfill({ status:400, json:{error:'蓝牙连接超时'} });
+  });
+  const button = name => page.getByRole('button', { name, exact:typeof name === 'string' });
+  await button(/NAS 后台/).click();
+  await button(/播放输出设置/).click();
+  await button('蓝牙音箱').click();
+  await page.getByRole('combobox', { name:'蓝牙音箱' }).selectOption(device.address, { timeout:3500 });
+  await button('连接').click();
+  await page.getByText('蓝牙连接超时').waitFor({ timeout:3500 });
+  await button('连接').click();
+  await page.getByText(/已连接 书房音箱/).waitFor({ timeout:3500 });
+  assert.equal(await page.getByText('蓝牙连接超时').count(), 0);
+  assert.equal(attempts, 2);
+  assert.deepEqual(posts, []);
+});

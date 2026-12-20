@@ -11,6 +11,7 @@ import { application } from '../server.mjs';
 import * as dlnaModule from '../dlna.mjs';
 
 const time = (minute, seconds = 0) => new Date(2026, 11, 21, 9, minute, seconds).getTime();
+const secondsOf = value => String(value).split(':').reduce((total, part) => total * 60 + Number(part), 0);
 const bluetooth = { address: 'AA:BB:CC:DD:EE:FF', name: '测试音箱' };
 const device = { id: 'uuid:tv-1', name: '客厅电视', address: '192.168.1.20' };
 const dlna = { type: 'dlna', ...device };
@@ -476,6 +477,64 @@ test('DLNA 搜索限制并发，旧蓝牙输出保存仍兼容', async t => {
   assert.deepEqual(engine.data.speaker, bluetooth);
   assert.equal(engine.data.volume, 12);
   assert.equal((await post('output', { address: 'fake', volume: 12 })).status, 400);
+});
+
+test('等待 DLNA 恢复时可搜索并配对蓝牙，改选输出后仅在手动继续时播放', async t => {
+  const home = temp(t);
+  const plays = [];
+  let rejectResume;
+  const output = fakeDlna({
+    play: (_track, _renderer, _volume, signal, _seconds, _position, _speed, onState, controls) => {
+      controls.resume = () => new Promise((_, reject) => { rejectResume = reject; });
+      onState('playing');
+      onState('paused', 18);
+      return once(signal, 'abort');
+    },
+  });
+  const audio = {
+    discover: async () => [{ ...bluetooth, kind: 'unknown' }],
+    pair: async address => assert.equal(address, bluetooth.address),
+    connect: async address => assert.equal(address, bluetooth.address),
+    inspect: async () => ({ speakers: [{ ...bluetooth, connected: true }], issues: [] }),
+    play: (track, address, volume, signal, _seconds, position) => {
+      plays.push({ id: track.id, address, volume, position });
+      return once(signal, 'abort');
+    },
+  };
+  const { engine, server, shutdown } = await application({ home, data: home, audio, dlna: output });
+  t.after(shutdown);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const post = async (route, body = {}) => {
+    const response = await fetch('http://127.0.0.1:' + server.address().port + '/app/tingyu/' + route, {
+      method: 'POST', headers: { 'x-trim-userid': 'a', 'x-trim-isadmin': 'true',
+        'x-tingyu': '1', 'content-type': 'application/json' }, body: JSON.stringify(body),
+    });
+    assert.equal(response.status, 200, route);
+    return response.json();
+  };
+  engine.files.set('track-a', { id: 'track-a', title: '潮汐' });
+  engine.save({ speaker: dlna });
+  void engine.start(['track-a']);
+  await settle();
+  assert.equal((await post('control', { action: 'resume' })).playback.resuming, true);
+  const [found] = await post('discover');
+  await post('connect', { address: found.address, pair: true });
+  assert.deepEqual(engine.data.speaker, dlna);
+  const saved = await post('output', { address: found.address, volume: 24 });
+  assert.deepEqual(saved.speaker, bluetooth);
+  assert.equal(saved.playback.resuming, true);
+  rejectResume(new Error('设备未继续播放'));
+  await settle();
+  const { playback } = engine.status();
+  assert.equal(playback.resuming, undefined);
+  assert.equal(playback.state, 'paused');
+  assert.equal(playback.position, 18);
+  assert.deepEqual(playback.ids, ['track-a']);
+  assert.equal(output.calls.play.length, 1);
+  assert.deepEqual(plays, []);
+  await post('control', { action: 'resume' });
+  assert.deepEqual(plays, [{ id: 'track-a', address: bluetooth.address, volume: 24, position: 18 }]);
 });
 
 test('DLNA 接手本机队列时自动使用 1 倍速并在状态中标记输出', async t => {
@@ -978,9 +1037,17 @@ async function soapFixture(t, options = {}) {
   let clock = 0;
   const device = {
     transport: 'STOPPED', commands: [], seeks: [], urls: [], uri: '', uploads: 0,
-    played: false, relTime: options.relTime ?? '00:00:13',
+    played: false, plays: 0, progress: false, relTime: options.relTime ?? '00:00:13',
     duration: options.duration ?? '00:30:36',
     ignoreResume: options.ignoreResume ?? false,
+    // Simulate real position movement from a NAS resume on. `stallPlay` makes
+    // only that Play report PLAYING while frozen; `stallFrom` freezes from
+    // that Play on, so a re-cast can be stuck too.
+    advance: options.advance ?? 0,
+    advanceFromPlay: options.advanceFromPlay ?? 2,
+    stallPlay: options.stallPlay ?? 0,
+    stallFrom: options.stallFrom ?? 0,
+    pauseToStopped: options.pauseToStopped ?? false,
   };
   const envelope = inner => '<?xml version="1.0"?>' +
     '<s:Envelope xmlns:s="http://schemas.xmlsoap.org/soap/envelope/"><s:Body>' +
@@ -1003,16 +1070,19 @@ async function soapFixture(t, options = {}) {
       respond(envelope('<u:SetAVTransportURIResponse/>'));
     } else if (action === 'Play') {
       device.commands.push(action);
+      device.plays++;
       const ignored = device.played && (device.ignoreResume === true ||
         (device.ignoreResume === 'same-uri' && device.uploads === 1));
       if (!ignored) {
         device.transport = 'PLAYING';
         device.played = true;
+        device.progress = !((device.stallPlay && device.plays === device.stallPlay) ||
+          (device.stallFrom && device.plays >= device.stallFrom));
       }
       respond(envelope('<u:PlayResponse/>'));
     } else if (action === 'Pause') {
       device.commands.push(action);
-      device.transport = 'PAUSED_PLAYBACK';
+      device.transport = device.pauseToStopped ? 'STOPPED' : 'PAUSED_PLAYBACK';
       respond(envelope('<u:PauseResponse/>'));
     } else if (action === 'Stop') {
       device.commands.push(action);
@@ -1024,6 +1094,10 @@ async function soapFixture(t, options = {}) {
       device.relTime = device.seeks.at(-1);
       respond(envelope('<u:SeekResponse/>'));
     } else if (action === 'GetPositionInfo') {
+      if (device.advance && device.progress && device.transport === 'PLAYING' &&
+          device.plays >= device.advanceFromPlay) {
+        device.relTime = dlnaModule._internals.formatTime(secondsOf(device.relTime) + device.advance);
+      }
       respond(envelope('<u:GetPositionInfoResponse>' +
         '<TrackDuration>' + device.duration + '</TrackDuration>' +
         '<RelTime>' + device.relTime + '</RelTime>' +
@@ -1181,7 +1255,10 @@ test('真实 SOAP 音箱暂停再恢复：同一会话、无 Stop 与重投，�
 });
 
 test('显式 NAS 继续被设备忽略时按暂停进度重投一次，保留队列与时限', async t => {
-  const { engine, device, advance } = await soapFixture(t, { ignoreResume: 'same-uri' });
+  // The first resume is ignored. Only the fresh cast advances after its Seek.
+  const { engine, device, advance } = await soapFixture(t, {
+    ignoreResume: 'same-uri', advance: 1, advanceFromPlay: 3,
+  });
   t.after(() => engine.stop());
   const deadline = Date.now() + 600000;
   void engine.start(['track-a', 'track-b'], null, false, { mode: 'repeat-all', deadline });
@@ -1206,6 +1283,7 @@ test('显式 NAS 继续被设备忽略时按暂停进度重投一次，保留队
   assert.equal(engine.playback.deadline, deadline);
   assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 2);
   assert.deepEqual(device.seeks, ['00:00:13']);
+  assert.ok(secondsOf(device.relTime) > 13);
   // Initial Play, the ignored resume Play, then the re-cast Play.
   assert.equal(device.commands.filter(name => name === 'Play').length, 3);
   assert.match(engine.data.events.find(event => /恢复播放失败/.test(event.message)).message,
@@ -1297,6 +1375,94 @@ test('恢复等待期间改选播放输出时保留暂停队列，不向新设�
   assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 1);
   assert.equal(device.commands.filter(name => name === 'Play').length, 2);
   assert.equal(engine.data.events.some(event => /播放输出已更改/.test(event.message)), true);
+});
+
+test('NAS 继续遇到假 PLAYING 时按冻结进度重投一次，随后暂停续播都正常', async t => {
+  for (const pauseToStopped of [false, true]) {
+    const { engine, device, advance } = await soapFixture(t, {
+      relTime: '00:00:18', duration: '00:10:00',
+      stallPlay: 2, advance: 1, pauseToStopped,
+    });
+    t.after(() => engine.stop());
+    const deadline = Date.now() + 600000;
+    void engine.start(['track-a', 'track-b'], null, false, { mode: 'repeat-all', deadline });
+    await waitPlayback(engine, () => engine.playback.state === 'playing', '未开始播放');
+    const ids = [...engine.playback.ids];
+
+    // Step 1: pause from the NAS; the renderer reports PAUSED or early STOPPED.
+    engine.control('pause');
+    await waitPlayback(engine, () => engine.playback.state === 'paused', '未进入暂停');
+    await waitPlayback(engine, () => engine.playback.offset === 18, '暂停进度未校准');
+    const frozen = engine.status().playback.position;
+
+    // Step 2: first continue. The renderer answers PLAYING but stays at 0:18.
+    // The interface stays paused and shows a pending resume.
+    engine.control('resume');
+    assert.equal(engine.playback.state, 'paused');
+    assert.equal(engine.playback.resuming, true);
+    assert.equal(engine.status().playback.position, frozen, '等待确认期间进度保持冻结');
+
+    // Step 3: after the grace, the single guarded re-cast continues from the
+    // frozen position with the same queue, index, mode and deadline.
+    await waitPlayback(engine, () => engine.playback.state === 'playing', '假 PLAYING 未重投恢复');
+    assert.deepEqual(engine.playback.ids, ids);
+    assert.equal(engine.playback.index, 0);
+    assert.equal(engine.playback.mode, 'repeat-all');
+    assert.equal(engine.playback.deadline, deadline);
+    assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 2);
+    assert.deepEqual(device.seeks, ['00:00:18']);
+    assert.equal(device.commands.filter(name => name === 'Play').length, 3);
+    assert.ok(secondsOf(device.relTime) >= 18, '重投后应从暂停位置继续');
+    // The abandoned cast is released before the new one.
+    await assert.rejects(fetch(device.urls[0]));
+
+    // Steps 4/5: pause and continue again on the recovered session are normal.
+    engine.control('pause');
+    await waitPlayback(engine, () => engine.playback.state === 'paused', '重投后再次暂停失败');
+    engine.control('resume');
+    await waitPlayback(engine, () => engine.playback.state === 'playing', '重投后再次继续失败');
+    assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 2);
+    assert.equal(device.commands.filter(name => name === 'Play').length, 4);
+    assert.equal(engine.playback.resuming, undefined);
+
+    // No extra re-cast or retry loop once playback is healthy again.
+    advance(60000);
+    await delay(40);
+    assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 2);
+  }
+});
+
+test('重投后设备持续假 PLAYING 时以可见错误结束并保留队列进度，不循环', async t => {
+  const { engine, device, advance } = await soapFixture(t, { stallFrom: 2, advance: 1 });
+  t.after(() => engine.stop());
+  const deadline = Date.now() + 600000;
+  void engine.start(['track-a', 'track-b'], null, false, { mode: 'repeat-all', deadline });
+  await waitPlayback(engine, () => engine.playback.state === 'playing', '未开始播放');
+  const ids = [...engine.playback.ids];
+
+  engine.control('pause');
+  await waitPlayback(engine, () => engine.playback.state === 'paused', '未进入暂停');
+  await waitPlayback(engine, () => engine.playback.offset === 13, '暂停进度未校准');
+
+  engine.control('resume');
+  await waitPlayback(engine, () => engine.playback.state === 'error', '持续假 PLAYING 未报错');
+  assert.match(engine.playback.message, /未继续播放/);
+  assert.deepEqual(engine.playback.ids, ids);
+  assert.equal(engine.playback.index, 0);
+  assert.equal(engine.playback.offset, 13);
+  assert.equal(engine.playback.mode, 'repeat-all');
+  assert.equal(engine.playback.deadline, deadline);
+  assert.equal(engine.status().playback.position, 13);
+  assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 2);
+  assert.equal(device.commands.filter(name => name === 'Play').length, 3);
+  assert.deepEqual(device.seeks, ['00:00:13']);
+
+  // No retry loop after the visible failure.
+  advance(120000);
+  await delay(80);
+  assert.equal(device.commands.filter(name => name === 'SetAVTransportURI').length, 2);
+  assert.equal(device.commands.filter(name => name === 'Play').length, 3);
+  assert.equal(engine.playback.state, 'error');
 });
 
 test('连续点击继续只发送一次恢复请求，期间不会重复 Play', async t => {

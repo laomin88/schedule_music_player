@@ -220,8 +220,14 @@ test('只有本次搜索的管理员可在两分钟内配对，连接成功不�
   const home = temp(t);
   const calls = [];
   let ready = false;
+  const nearby = [
+    { ...speaker, kind: 'audio' },
+    { address: '00:00:00:00:00:02', name: '键盘', kind: 'other' },
+    { address: '00:00:00:00:00:03', name: '手环', kind: 'paired' },
+    { address: '00:00:00:00:00:04', name: '无法读取', kind: 'unavailable' },
+  ];
   const { engine, server, shutdown } = await application({ home, data: home, roots: [], audio: {
-    discover: async () => [speaker],
+    discover: async () => nearby,
     pair: async address => { calls.push('pair ' + address); },
     connect: async address => { calls.push('connect ' + address); ready = true; },
     inspect: async () => ({ speakers: ready ? [{ ...speaker, connected: true }] : [], issues: [] }),
@@ -235,7 +241,10 @@ test('只有本次搜索的管理员可在两分钟内配对，连接成功不�
   });
   const data = { address:speaker.address, pair:true };
   assert.equal((await post('connect', data)).status, 400);
-  assert.deepEqual(await (await post('discover')).json(), [speaker]);
+  assert.deepEqual(await (await post('discover')).json(), nearby);
+  for (const device of nearby.slice(1)) {
+    assert.equal((await post('connect', { ...data, address: device.address })).status, 400);
+  }
   assert.equal((await post('connect', data, 'b')).status, 400);
   assert.equal((await post('connect', { ...data, address: '00:00:00:00:00:01' })).status, 400);
   t.mock.timers.tick(120001);
@@ -380,4 +389,41 @@ test('管理员可按范围读取 NAS 音视频，拒绝越界、替换链接、
     body:JSON.stringify({url:'http://127.0.0.1/',media:true})});
   assert.equal((await share({})).status,403);
   assert.equal((await share({'X-Tingyu':'1'})).status,400);
+});
+
+test('仅试听使用已连接的蓝牙音箱，保留 DLNA 设置，拒绝未连接地址和占用中的队列', async t => {
+  const home = temp(t);
+  const calls = [];
+  const pending = { address:'11:22:33:44:55:66', name:'等待验证的音箱' };
+  const { engine, server, shutdown } = await application({ home, data: home, roots: [], audio: {
+    inspect: async () => ({ speakers: [{ ...speaker, connected: true }], pendingSpeakers: [pending], issues: [] }),
+    connect: async address => { calls.push(address); },
+    play: async (_track, address, volume, _signal, seconds) => { calls.push([address, volume, seconds]); },
+  } });
+  t.after(shutdown);
+  server.listen(0, '127.0.0.1');
+  await once(server, 'listening');
+  const post = (route, data = {}) => fetch('http://127.0.0.1:' + server.address().port + '/app/tingyu/' + route, {
+    method: 'POST', headers: { 'x-trim-userid':'a', 'x-trim-isadmin':'true', 'x-tingyu':'1', 'content-type':'application/json' },
+    body: JSON.stringify(data),
+  });
+  const dlna = { type:'dlna', id:'uuid:tv', name:'电视', address:'192.168.1.10' };
+  engine.save({speaker:dlna, volume:40});
+  engine.files.set('song', {title:'示例'});
+  const data = {id:'song', address:speaker.address, volume:57};
+  assert.equal((await post('sample',data)).status,400);
+  assert.equal((await post('inspect')).status,200);
+  assert.equal((await post('sample',{...data,address:pending.address})).status,400);
+  assert.equal((await post('output',{address:pending.address,volume:15})).status,400);
+  assert.equal((await post('connect',{address:pending.address,pair:true})).status,400);
+  assert.equal((await post('connect',{address:pending.address,pair:false})).status,400);
+  assert.deepEqual(calls.splice(0),[pending.address]);
+  assert.equal((await post('sample',data)).status,200);
+  assert.deepEqual(engine.data.speaker,dlna);
+  assert.equal(engine.data.volume,40);
+  assert.equal(engine.playback.state,'idle');
+  engine.playback={state:'paused', ids:['song'], offset:20};
+  assert.equal((await post('sample',data)).status,400);
+  assert.equal(engine.playback.offset,20);
+  assert.deepEqual(calls,[speaker.address,[speaker.address,15,5]]);
 });

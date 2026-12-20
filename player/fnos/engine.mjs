@@ -285,7 +285,13 @@ export class Engine {
       // renderer is told to stay paused so a later confirmation cannot start
       // sound, and a late ignore result must not re-cast the track.
       if (session?.resuming) {
+        // The old attempt is void at once: its Play, confirmation reads and
+        // late results must not own the next resume. A tap right after this
+        // pause starts a fresh attempt with its own Play instead of being
+        // merged onto the cancelled one.
         session.resumeAttempt = null;
+        session.resuming = null;
+        delete p.resuming;
         session.controls?.pause?.()?.catch?.(error => {
           if (this.dlnaSession !== session || this.current !== session.controller) return;
           this.log('暂停失败 · ' + (error?.message || '设备未响应'));
@@ -336,7 +342,14 @@ export class Engine {
     const task = session.controls.resume();
     session.resuming = task;
     session.resumeAttempt = attempt;
-    const clear = () => { if (session.resuming === task) session.resuming = null; };
+    // Keep showing the frozen queue, but mark that a resume is being verified
+    // so the NAS interface can say so and still let the user cancel it.
+    const pending = this.playback;
+    if (pending.state === 'paused') pending.resuming = true;
+    const clear = () => {
+      if (session.resuming === task) session.resuming = null;
+      if (session.resumeAttempt === attempt && this.playback === pending) delete pending.resuming;
+    };
     task.then(clear, clear);
     task.catch(error => {
       // A newer pause cancels this attempt. Auto-advance also reuses the
@@ -425,7 +438,8 @@ export class Engine {
   }
 
   start(ids, minutes = null, sample = false, options = {}) {
-    const { speaker, volume } = this.data;
+    // Preview a connected Bluetooth speaker without changing scheduled output.
+    const { speaker, volume } = sample && options.preview ? options.preview : this.data;
     const { index = 0, position = 0, speed = 1, mode = minutes ? 'repeat-all' : 'normal' } = options;
     if (!speaker) throw new Error('请先选择蓝牙或 DLNA 输出设备。');
     const outputType = speaker.type === 'dlna' ? 'dlna' : 'bluetooth';
@@ -466,6 +480,9 @@ export class Engine {
         // Log the start only once the first track is confirmed, so an offline or
         // rejected renderer is never recorded as already playing.
         let announced = false;
+        // Only the first track of a recovery start needs the stalled-PLAYING
+        // health check; after it ends, later tracks are ordinary playback.
+        let recovering = Boolean(options.recover);
         const announce = track => {
           if (announced) return;
           announced = true;
@@ -481,6 +498,7 @@ export class Engine {
             // Only report "playing" once the renderer confirms the stream started.
             Object.assign(p, { state: 'connecting', title: track.title, began: undefined });
             const controls = {};
+            if (recovering) controls.recover = true;
             // Pin the device identity: a later saved-output change must never
             // redirect a recovery cast to a different speaker.
             const session = { controller, controls,
@@ -510,6 +528,7 @@ export class Engine {
             } finally {
               if (this.dlnaSession === session) this.dlnaSession = null;
             }
+            recovering = false;
           } else {
             Object.assign(p, { state: 'playing', title: track.title, began: Date.now() });
             announce(track);

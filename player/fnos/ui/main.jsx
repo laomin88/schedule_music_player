@@ -260,7 +260,7 @@ function App() {
       <aside>
         <img src={disc} alt="" className={playback.state === 'playing' ? 'spinning' : ''}/>
         <div className="now">
-          <small>{paused ? '已暂停' : current
+          <small>{paused ? (playback.resuming ? '正在恢复播放…' : '已暂停') : current
             ? (playback.state === 'playing' ? '正在播放' + (playbackDlna ? ' · DLNA' : '') : '正在连接' + (playbackDlna ? ' DLNA 设备' : '蓝牙音箱'))
             : speaker ? (selectedDlna ? 'DLNA 播放' : '蓝牙播放') : '选择播放输出'}</small>
           <h2>{current || paused ? playback.title : playback.state === 'error' ? '播放未成功' : next ? '等待播放计划' : '等待播放'}</h2>
